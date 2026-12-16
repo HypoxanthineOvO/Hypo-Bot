@@ -4,10 +4,13 @@ import gzip
 import io
 import os
 from pathlib import Path
+import secrets
+import sys
 import tarfile
 import tempfile
 
 import httpx
+import yaml
 
 from .brand import APP_NAME, CLI_NAME, CONFIG_FILENAME, LEGACY_CONFIG_FILENAME
 from .config import ConfigLoadError, load
@@ -18,6 +21,20 @@ from .stack import Stack, StackError, alive, probe
 from .stack_config import check_setup, plan
 
 TEMPLATES = ("grad-student", "undergrad", "office-worker")
+
+
+def with_console_token(content):
+    settings = yaml.safe_load(content)
+    runtime = settings.setdefault("runtime", {})
+    token = runtime.get("console_token")
+    if token == "${HYPO_CONSOLE_TOKEN:-}":
+        # Keep template comments and the environment override.
+        default = secrets.token_urlsafe(24)
+        return content.replace(token.encode(), f"${{HYPO_CONSOLE_TOKEN:-{default}}}".encode())
+    if not token or not token.strip():
+        runtime["console_token"] = secrets.token_urlsafe(24)
+        return yaml.safe_dump(settings, allow_unicode=True, sort_keys=False).encode()
+    return content
 
 
 def init_profile(directory, template, force):
@@ -43,7 +60,10 @@ def init_profile(directory, template, force):
         fd, temporary = tempfile.mkstemp(prefix=".template-", dir=target.parent)
         try:
             with os.fdopen(fd, "wb") as output:
-                output.write(path.read_bytes())
+                content = path.read_bytes()
+                if target == directory / CONFIG_FILENAME:
+                    content = with_console_token(content)
+                output.write(content)
             if force:
                 os.replace(temporary, target)
             else:
@@ -209,7 +229,9 @@ def run(args):
             print(f"Core · {state.processes[0].url}/health")
             if dist_directory(snapshot.runtime):
                 print(f"控制台 · {state.processes[0].url}/")
-            status(stack, state, services)
+            if status(stack, state, services):
+                print("[FAIL] 部分服务未通过健康检查，进程已保留。请用 status 复查或用 logs 查看原因。", file=sys.stderr)
+                return 1
         return 0
 
     state = stack.read()

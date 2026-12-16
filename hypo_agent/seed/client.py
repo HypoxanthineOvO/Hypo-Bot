@@ -17,8 +17,9 @@ def execute(action, config_dir, data_dir, seed_dir=None, take_file=(), *, fill_o
     base = f"http://{host}:{config.runtime.port}/v1/admin/seed"
     expected = Path(data_dir).resolve()
     source = str(Path(seed_dir or config.runtime.seed_dir).resolve())
-    with httpx.Client(headers={"Authorization": "Bearer " + config.runtime.console_token},
-                      timeout=30, trust_env=False) as http:
+    token = config.runtime.console_token.strip()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    with httpx.Client(headers=headers, timeout=30, trust_env=False) as http:
         try:
             response = http.get(base + "/status")
         except httpx.ConnectError:
@@ -26,6 +27,8 @@ def execute(action, config_dir, data_dir, seed_dir=None, take_file=(), *, fill_o
         except httpx.HTTPError as exc:
             raise AgentError("unavailable", "无法确认核心状态，不会绕过核心写库，请稍后再试", True) from exc
         if response is not None:
+            if not token and response.status_code in (401, 403):
+                raise AgentError("unauthorized", "在线建档需要 runtime.console_token，请在配置包设置后让核心加载")
             check_response(response)
             try:
                 actual = Path(response.json()["data_dir"]).resolve()

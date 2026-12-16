@@ -1,6 +1,8 @@
 from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+import shutil
 from pathlib import Path
 import re
 import socket
@@ -123,7 +125,10 @@ async def test_template_init_doctor_and_empty_database_start(tmp_path, monkeypat
     profile = tmp_path / "profile"
     monkeypatch.setenv("HYPO_CORE_PORT", str(free_ports[0]))
     monkeypatch.setenv("HYPO_SIM_PORT", str(free_ports[1]))
+    monkeypatch.delenv("HYPO_CONSOLE_TOKEN", raising=False)
     execute("init", "--profile", profile, "--template", name, cwd=tmp_path)
+    assert len(load(profile).runtime.console_token) == 32
+    assert (profile / CONFIG_FILENAME).stat().st_mode & 0o077 == 0
     doctor = execute("doctor", "--profile", profile, cwd=tmp_path)
     assert "[FAIL]" not in doctor.stdout and "首次启动资料校验通过" in doctor.stdout
     async with public_client(profile, tmp_path / "data") as (app, client):
@@ -292,7 +297,8 @@ def test_demo_channel_scan(tmp_path):
         assert (tmp_path / "avatars" / f"{name}.png").read_bytes().startswith(b"\x89PNG")
 
 
-def test_channel_scan_reads_paginated_source_and_keeps_missing_avatar(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["legacy", "profile", "override"])
+def test_channel_scan_reads_paginated_source_and_keeps_missing_avatar(tmp_path, monkeypatch, mode):
     requests = []
     prefix = "/v1/accounts/simulated-account"
     token = "synthetic-scan-token"
@@ -337,12 +343,34 @@ def test_channel_scan_reads_paginated_source_and_keeps_missing_avatar(tmp_path, 
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            subprocess.run([sys.executable, str(ROOT / "onboarding/scan_channels.py"), "--wechat-url",
-                            f"http://127.0.0.1:{server.server_port}", "--out-dir", str(tmp_path)],
+            url = f"http://127.0.0.1:{server.server_port}"
+            args = ["--wechat-url", url]
+            if mode != "legacy":
+                monkeypatch.setenv("HYPO_WECHAT_TOKEN", "wrong")
+                (tmp_path / CONFIG_FILENAME).write_text("""
+adapters:
+  wechat: {enabled: true, config_file: adapters/private.yaml}
+channels:
+  channels:
+    - {id: local, kind: real, endpoint: 'http://127.0.0.1:18423/local', token: fixture, seen_from: owner, self_account: demo}
+""")
+                (tmp_path / "adapters").mkdir()
+                (tmp_path / "read-token").write_text(token)
+                (tmp_path / "adapters/private.yaml").write_text(yaml.safe_dump({
+                    "url": url if mode == "profile" else "http://127.0.0.1:1",
+                    "token_file": "read-token" if mode == "profile" else "missing",
+                    "channels": [{"channel_id": "local", "account": "simulated-account" if mode == "profile" else "wrong"}],
+                }))
+                args = ["--profile", str(tmp_path)]
+                if mode == "override":
+                    args.extend(["--wechat-url", url, "--wechat-account", "simulated-account",
+                                 "--wechat-token-file", str(tmp_path / "read-token")])
+            subprocess.run([sys.executable, str(ROOT / "onboarding/scan_channels.py"), *args, "--out-dir", str(tmp_path)],
                            check=True, capture_output=True, text=True, timeout=10)
         finally:
             server.shutdown()
             thread.join()
+    assert ("/v1/health" in requests) == (mode == "legacy")
     markdown = (tmp_path / "contacts-and-groups.md").read_text(encoding="utf-8")
     assert "课题 &#124; 小组 | class@chatroom | ![头像](avatars/G01.png)" in markdown
     assert "wxid_demo_person | —" in markdown
@@ -374,3 +402,150 @@ def test_legacy_profile_and_new_filename_precedence(tmp_path):
     modern = tmp_path / CONFIG_FILENAME
     modern.write_text("runtime: {port: 18456}\n", encoding="utf-8")
     assert load(tmp_path).runtime.port == 18456
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Node.js required")
+def test_pi_lock_survives_exec_and_releases_on_exit(tmp_path):
+    script = tmp_path / "scripts/start-pi-host.sh"
+    script.parent.mkdir()
+    shutil.copy(ROOT / "scripts/start-pi-host.sh", script)
+    entry = tmp_path / "pi_host/src/main.ts"
+    entry.parent.mkdir(parents=True)
+    entry.write_text('console.log("ready"); process.stdin.resume();')
+    env = dict(os.environ, HYPO_PI_SESSIONS_DIR=str(tmp_path / "sessions"), HYPO_PI_PYTHON=sys.executable)
+    with subprocess.Popen([script], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as host:
+        assert host.stdout.readline().strip() == "ready"
+        duplicate = subprocess.run([script], env=env, capture_output=True, text=True, timeout=3)
+        assert duplicate.returncode and "重复启动" in duplicate.stderr
+        host.stdin.close()
+        host.wait(timeout=5)
+    subprocess.run([script], env=env, stdin=subprocess.DEVNULL, check=True, timeout=5)
+
+
+def test_pi_doctor_without_flock(tmp_path, monkeypatch):
+    from hypo_agent import stack_config
+    from hypo_agent.config.runtime import RuntimeConfig
+
+    for name in ("scripts/start-pi-host.sh", "pi_host/src/main.ts", "pi_host/node_modules/yaml/package.json",
+                 "pi_host/node_modules/@earendil-works/pi-coding-agent/package.json"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    monkeypatch.setattr(stack_config, "REPO_DIR", tmp_path)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, "v24.0.0"))
+    checks = []
+    stack_config.pi_checks(RuntimeConfig(backend="pi", pi_auto_start=True, console_token="fixture"), Path("/data"), checks)
+    assert [check.level for check in checks] == ["PASS"]
+
+
+@pytest.mark.parametrize("extra, endpoint, warn", [(0, None, False), (1, None, True), (1, "http://127.0.0.1:8000", False)])
+def test_pi_doctor_socket_utf8_length(monkeypatch, extra, endpoint, warn):
+    from hypo_agent import stack_config
+    from hypo_agent.config.runtime import RuntimeConfig
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, "v24.0.0"))
+    directory = "/" + "测" * 29 + "x" * (2 + extra)
+    assert len(f"{directory}/host.sock".encode("utf-8")) == 100 + extra
+    runtime = RuntimeConfig(backend="pi", pi_auto_start=True, console_token="fixture",
+                            pi_sessions_dir=directory, pi_endpoint=endpoint)
+    checks = []
+    stack_config.pi_checks(runtime, Path("/data"), checks)
+    warnings = [c for c in checks if "socket" in c.message]
+    assert len(warnings) == int(warn)
+    if warn:
+        assert warnings[0].level == "WARN"
+        assert all(key in warnings[0].message for key in ("101", "--profile", "HYPO_PI_SESSIONS_DIR", "pi_endpoint"))
+
+
+@pytest.mark.parametrize("name", ["wechat", "qq"])
+def test_doctor_checks_each_bound_account(name):
+    from hypo_agent.stack_config import source_check
+
+    accounts = {"other": {"state": "live"}, "first": {"state": "catchup"}, "second": {"state": "offline"}}
+    targets = ["first", "second", "third"]
+    checks = []
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"accounts": accounts}))
+    with httpx.Client(transport=transport) as client:
+        source_check(name, "http://localhost", client, checks, targets)
+        assert checks[0].level == "WARN"
+        assert "second" in checks[0].message and "third" in checks[0].message
+        assert "first" not in checks[0].message and "other" not in checks[0].message
+        accounts.update(second={"state": "live"}, third={"state": "initial_import"})
+        source_check(name, "http://localhost", client, checks, targets)
+        assert checks[1].level == "PASS"
+
+
+@pytest.mark.parametrize("code", [401, 403, 200])
+def test_doctor_qq_read_token(tmp_path, code):
+    from hypo_agent.stack_config import plan
+    from onboarding.scan_channels import profile_source
+    from argparse import Namespace
+
+    (tmp_path / CONFIG_FILENAME).write_text("""
+adapters:
+  qq: {enabled: true, port: 18424}
+channels:
+  channels:
+    - {id: local, kind: real, endpoint: 'http://127.0.0.1:18424/local', token: fixture, seen_from: owner, self_account: demo}
+""")
+    (tmp_path / "qq.yaml").write_text("""
+url: http://127.0.0.1:6280
+token_file: read-token
+channels: [{channel_id: local, account: local-demo}]
+""")
+    (tmp_path / "read-token").write_text("synthetic-read")
+    profile = load(tmp_path)
+    source, accounts = profile_source("qq", Namespace(profile=tmp_path, qq_url=None, qq_token_file=None,
+                                                       qq_account=None), profile)
+    assert accounts == ["local-demo"] and source.token == "synthetic-read"
+
+    def respond(request):
+        assert str(request.url) == source.url + "/v1/health"
+        assert request.headers["Authorization"] == "Bearer synthetic-read"
+        return httpx.Response(code, json={"accounts": {"local-demo": {"state": "live"}}})
+
+    checks = []
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        plan(profile, tmp_path, tmp_path / "data", client, checks, True)
+    assert [check.level for check in checks] == ["PASS" if code == 200 else "FAIL"]
+    if code != 200:
+        assert str(code) in checks[0].message and "令牌" in checks[0].message
+
+
+def test_up_reports_unhealthy_and_online_seed_auth(tmp_path, monkeypatch, free_ports, capsys):
+    from hypo_agent import cli
+    from hypo_agent.seed.client import execute as seed
+    from hypo_agent.schema import AgentError
+
+    profile = tmp_path / "profile"
+    monkeypatch.delenv("HYPO_CONSOLE_TOKEN", raising=False)
+    monkeypatch.setenv("HYPO_CORE_PORT", str(free_ports[0]))
+    monkeypatch.setenv("HYPO_SIM_PORT", str(free_ports[1]))
+    cli.init_profile(profile, "grad-student", False)
+    probe = cli.probe
+    monkeypatch.setattr(cli, "probe", lambda client, proc, channel=None:
+                        False if channel else probe(client, proc))
+    args = ["--profile", str(profile)]
+    try:
+        assert cli.main(["up", *args]) == 1
+        output = capsys.readouterr()
+        assert "0/1 健康" in output.out and "[FAIL]" in output.err
+        assert seed("diff", profile, profile / "data")[1] == "核心接口"
+        old = tmp_path / "legacy"
+        old.mkdir()
+        (old / CONFIG_FILENAME).write_text(f"runtime: {{port: {free_ports[0]}}}")
+        with pytest.raises(AgentError, match="console_token"):
+            seed("diff", old, profile / "data")
+    finally:
+        cli.main(["down", *args])
+
+
+def test_template_literal_token_defaults():
+    from hypo_agent.cli import with_console_token
+
+    empty = b'runtime: {console_token: ""}'
+    first, second = [yaml.safe_load(with_console_token(empty))["runtime"]["console_token"] for _ in range(2)]
+    assert first != second and len(first) == len(second) == 32
+    configured = b'runtime: {console_token: custom}'
+    assert with_console_token(configured) == configured

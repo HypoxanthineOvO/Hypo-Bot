@@ -2,7 +2,6 @@
 from dataclasses import dataclass
 import os
 from pathlib import Path
-import shutil
 import socket
 import subprocess
 import tempfile
@@ -60,10 +59,10 @@ def adapter_spec(name, directory, process, channels, data_dir, client, checks, p
         from adapters.qqbot.config import QQBotConfig
         model = QQBotConfig
     elif name == "wechat":
-        from adapters.wechat.config import WechatConfig, resolve_url
+        from adapters.wechat.config import WechatConfig, resolve_token, resolve_url
         model = WechatConfig
     else:
-        from adapters.qq.config import QQConfig, resolve_url
+        from adapters.qq.config import QQConfig, resolve_token, resolve_url
         model = QQConfig
 
     path = process.config_file or directory / f"{name}.yaml"
@@ -88,26 +87,30 @@ def adapter_spec(name, directory, process, channels, data_dir, client, checks, p
         if url is None:
             raise AdapterPlanError("上游服务需要使用本机 HTTP(S) 地址")
         if probe_sources:
-            source_check(name, url, client, checks)
+            targets = [binding.account for binding in spec.channels]
+            source_check(name, url, client, checks, targets, resolve_token(spec))
     return args, bound
 
 
-def source_check(name, url, client, checks):
+def source_check(name, url, client, checks, targets, token=None):
     title = {"wechat": "Hypo-WeChat", "qq": "Hypo-QQ"}[name]
     try:
-        response = client.get(str(url).rstrip("/") + "/v1/health")
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        response = client.get(str(url).rstrip("/") + "/v1/health", headers=headers)
         if response.status_code in (401, 403):
-            checks.append(Check("PASS", f"{title} 可达，账号状态需使用只读令牌检查"))
+            checks.append(Check("FAIL", f"{title} HTTP {response.status_code}，只读令牌缺失、错误或权限不足"))
         elif response.is_success:
             health = response.json()
             accounts = health.get("accounts", {}) if isinstance(health, dict) else {}
-            if isinstance(accounts, dict) and any(
-                isinstance(item, dict) and item.get("state") in {"live", "catchup", "initial_import"}
-                for item in accounts.values()
-            ):
-                checks.append(Check("PASS", f"{title} 有已登录账号"))
-            else:
-                checks.append(Check("WARN", f"{title} 可达。请确认目标账号已登录"))
+            unready = []
+            for target in targets:
+                item = accounts.get(target) if isinstance(accounts, dict) else None
+                if not isinstance(item, dict) or item.get("state") not in ("live", "catchup", "initial_import"):
+                    unready.append(target)
+            if unready:
+                checks.append(Check("WARN", f"{title} 未就绪账号：{'、'.join(unready)}。请检查账号绑定和登录状态"))
+            elif targets:
+                checks.append(Check("PASS", f"{title} 目标账号均已登录"))
         else:
             checks.append(Check("WARN", f"{title} 健康接口返回 HTTP {response.status_code}。请检查服务配置"))
     except (httpx.HTTPError, ValueError):
@@ -194,6 +197,13 @@ def pi_checks(runtime, data_dir, checks):
                             "Pi Host 未就绪。请启动独立 Pi Host 或配置 pi_auto_start"))
         return
 
+    if not runtime.pi_socket and not runtime.pi_endpoint:
+        directory = Path(runtime.pi_sessions_dir or data_dir / "pi-sessions").expanduser()
+        size = len(str((directory / "host.sock").resolve()).encode("utf-8"))
+        if size > 100:
+            checks.append(Check("WARN", f"Pi Host 默认 Unix socket 路径为 {size} 字节，超过 100 字节。"
+                                "请缩短 --profile 或 HYPO_PI_SESSIONS_DIR 路径，或显式配置 TCP 地址 pi_endpoint"))
+
     try:
         version = subprocess.run(["node", "--version"], capture_output=True, text=True, timeout=3, check=True)
         node_ok = int(version.stdout.removeprefix("v").split(".")[0]) >= 24
@@ -202,10 +212,10 @@ def pi_checks(runtime, data_dir, checks):
     if not node_ok:
         checks.append(Check("FAIL", "Pi Host 需要 Node.js 24 或更新版本"))
     host = REPO_DIR / "pi_host"
-    if not (REPO_DIR / "scripts/start-pi-host.sh").is_file() or not shutil.which("flock") or not all(
+    if not (REPO_DIR / "scripts/start-pi-host.sh").is_file() or not (host / "src/main.ts").is_file() or not all(
             (host / "node_modules" / name / "package.json").is_file()
             for name in ("@earendil-works/pi-coding-agent", "yaml")):
-        checks.append(Check("FAIL", "Pi Host 自启动需要源码、flock 和依赖。请执行 npm --prefix pi_host ci"))
+        checks.append(Check("FAIL", "Pi Host 自启动需要源码和依赖。请执行 npm --prefix pi_host ci"))
     elif node_ok:
         checks.append(Check("PASS", "Pi Host 自启动依赖齐全"))
 

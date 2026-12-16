@@ -1,7 +1,7 @@
 # 合入个人配置包的 runtime。按提供商实际支持的模型调整 models，并在 pi_cpa_models 登记不带提供商前缀的 ID。
 # pi_cpa_models: [gpt-6.2-sol, gpt-6.1-terra, gpt-6.3-astra]
 # 例如要使用 Astra，可把 models.director 改为 openai-compatible/gpt-6.3-astra。
-# Overlay these fields on runtime.yaml in the configuration directory for this Core.
+# Merge these fields into the runtime section of the profile’s hypo-bot.yaml.
 # Install dependencies with npm ci --prefix pi_host (Node 24+).
 backend: pi
 host: 127.0.0.1

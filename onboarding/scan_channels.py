@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""只扫描选中的本机微信或个人 QQ 名录。请显式传 --wechat 或 --qq，省略渠道会尝试两者。仅用模拟器、邮件、QQ Bot 或 Telegram 时无需扫描。"""
+"""只扫描选中的本机微信或个人 QQ 名录。请显式传 --wechat 或 --qq，省略渠道时扫描配置包启用的渠道，无配置包则尝试两者。仅用模拟器、邮件、QQ Bot 或 Telegram 时无需扫描。"""
 from __future__ import annotations
 
 import argparse
@@ -99,6 +99,27 @@ def origin(url):
     return target.scheme, target.hostname, target.port or (443 if target.scheme == "https" else 80)
 
 
+def profile_source(channel, args, profile):
+    from hypo_agent.config.adapter_profile import adapter_settings
+    if channel == "wechat":
+        from adapters.wechat.config import WechatConfig as Model, resolve_token, resolve_url
+    else:
+        from adapters.qq.config import QQConfig as Model, resolve_token, resolve_url
+
+    process = getattr(profile.adapters, channel)
+    spec = adapter_settings(process.config_file or args.profile / f"{channel}.yaml", Model, args.profile)
+    active = {item.id for item in profile.channels.channels if item.enabled}
+    accounts = getattr(args, f"{channel}_account") or [
+        binding.account for binding in spec.channels if binding.channel_id in active
+    ]
+    if not accounts or not all(account.strip() for account in accounts):
+        raise ValueError("没有已启用的账号绑定")
+    url = getattr(args, f"{channel}_url") or resolve_url(spec)
+    file = getattr(args, f"{channel}_token_file")
+    token = file.expanduser().read_text(encoding="utf-8").strip() if file else resolve_token(spec)
+    return local_source(channel, url, token), accounts
+
+
 def source_settings(channel, args):
     prefix = f"HYPO_{channel.upper()}"
     config_path = Path(os.environ.get(f"{prefix}_CLIENT_CONFIG",
@@ -110,18 +131,22 @@ def source_settings(channel, args):
     if (not explicit_url or not (explicit_file or token)) and config_path.is_file():
         config = tomllib.loads(config_path.read_text(encoding="utf-8"))
     url = explicit_url or config.get("url") or f"http://127.0.0.1:{DEFAULT_PORTS[channel]}"
-    endpoint = origin(url)
-    if not endpoint or urlsplit(url).query or urlsplit(url).fragment:
-        raise ValueError("渠道地址须为本机 HTTP(S) 地址")
-    host = endpoint[1]
-    if host != "localhost" and ("%" in host or not ip_address(host).is_loopback):
-        raise ValueError("渠道地址须为本机 HTTP(S) 地址")
     file = explicit_file or (config.get("token_file") if not token else None)
     if file:
         path = Path(file).expanduser()
         if not explicit_file:
             path = config_path.parent / path
         token = path.read_text(encoding="utf-8").strip()
+    return local_source(channel, url, token)
+
+
+def local_source(channel, url, token):
+    endpoint = origin(url)
+    if not endpoint or urlsplit(url).query or urlsplit(url).fragment:
+        raise ValueError("渠道地址须为本机 HTTP(S) 地址")
+    host = endpoint[1]
+    if host != "localhost" and ("%" in host or not ip_address(host).is_loopback):
+        raise ValueError("渠道地址须为本机 HTTP(S) 地址")
     return Source(channel, url.rstrip("/"), token.strip() if token else None)
 
 
@@ -295,6 +320,7 @@ def report(out_dir, entries, sources, *, demo, problems):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", type=Path, help="从个人配置包读取渠道、服务账号和只读令牌")
     parser.add_argument("--demo", action="store_true", help="使用虚构名录与头像，离线运行")
     parser.add_argument("--out-dir", type=Path, required=True, help="保存本地采访清单的目录")
     for name, title in TITLES.items():
@@ -316,10 +342,25 @@ def main(argv=None):
     else:
         found = {}
         successful = 0
+        profile = None
+        if args.profile:
+            from hypo_agent.config import load
+            args.profile = args.profile.expanduser().resolve()
+            try:
+                profile = load(args.profile)
+            except (OSError, ValueError):
+                parser.error("无法加载个人配置包，请检查配置路径、字段和环境变量")
+            selected = selected or [name for name in TITLES if getattr(profile.adapters, name).enabled]
+            if not selected:
+                parser.error("配置包未启用微信或个人 QQ")
         for channel in selected or TITLES:
             try:
-                source = sources[channel] = source_settings(channel, args)
-                scans, failures = scan(source, getattr(args, f"{channel}_account"), found)
+                if profile is None:
+                    source, accounts = source_settings(channel, args), getattr(args, f"{channel}_account")
+                else:
+                    source, accounts = profile_source(channel, args, profile)
+                sources[channel] = source
+                scans, failures = scan(source, accounts, found)
                 successful += scans
                 problems += failures
             except (OSError, ValueError, TypeError) as exc:

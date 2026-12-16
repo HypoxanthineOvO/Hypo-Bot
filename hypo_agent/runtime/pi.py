@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import stat
+import sys
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -153,7 +154,7 @@ class PiHostClient:
                 return
         except AgentError:
             pass
-        env = dict(os.environ, HYPO_PI_SESSIONS_DIR=str(self.directory),
+        env = dict(os.environ, HYPO_PI_PYTHON=sys.executable, HYPO_PI_SESSIONS_DIR=str(self.directory),
                    HYPO_PI_SKILLS_DIR=str(Path(cfg.pi_skills_dir).expanduser().resolve()))
         if cfg.auth_path:
             env["HYPO_PI_AUTH_PATH"] = str(Path(cfg.auth_path).expanduser().resolve())
