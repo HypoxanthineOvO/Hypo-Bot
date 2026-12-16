@@ -10,9 +10,12 @@ import re
 import sqlite3
 from typing import Literal
 from unicodedata import normalize
+from uuid import uuid4
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from hypo_agent.shared.owner_state import OWNER_STATE_KEY
+
+IDLE_FAILURE_LIMIT = 3
 
 DDL = """
 CREATE TABLE IF NOT EXISTS owner_state (
@@ -104,7 +107,8 @@ CREATE TABLE IF NOT EXISTS idle_task_runs (
     task_id TEXT PRIMARY KEY, last_run_at TEXT NOT NULL, status TEXT NOT NULL,
     provider TEXT NOT NULL, summary TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS idle_task_retry (
-    task_id TEXT PRIMARY KEY, failed_attempts INTEGER NOT NULL, next_retry_at TEXT NOT NULL);
+    task_id TEXT PRIMARY KEY, failed_attempts INTEGER NOT NULL, next_retry_at TEXT NOT NULL,
+    task_hash TEXT, episode TEXT, alert_reason TEXT, alerted TEXT);
 CREATE TABLE IF NOT EXISTS idle_task_proposals (
     task_id TEXT PRIMARY KEY, proposed_at TEXT NOT NULL, provider TEXT, summary TEXT);
 CREATE TABLE IF NOT EXISTS idle_repo_audits (
@@ -239,6 +243,13 @@ def core_db(path, mode="ro"):
 
 def table_exists(db, table):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
+
+
+def _ensure_idle_retry_columns(db):
+    columns = {row[1] for row in db.execute("PRAGMA table_info(idle_task_retry)")}
+    for name in ("task_hash", "episode", "alert_reason", "alerted"):
+        if name not in columns:
+            db.execute(f"ALTER TABLE idle_task_retry ADD COLUMN {name} TEXT")
 
 
 class State:
@@ -378,11 +389,26 @@ class State:
         last_run_at, status, provider, summary = rows[0]
         result = dict(task_id=task_id, last_run_at=last_run_at, status=status, provider=provider, summary=summary)
         if status == "failed":
-            retry = self.read("SELECT failed_attempts,next_retry_at FROM idle_task_retry WHERE task_id=?",
-                              (task_id,), table="idle_task_retry")
-            attempts, retry_at = retry[0] if retry else (1, (parse_time(last_run_at) + timedelta(hours=1)).isoformat())
-            result.update(failed_attempts=attempts, next_retry_at=retry_at)
+            result.update(failed_attempts=0, next_retry_at=last_run_at, task_hash=None,
+                          episode=None, alert_reason=None, alerted=None)
+            with core_db(self.path) as db:
+                if table_exists(db, "idle_task_retry"):
+                    db.row_factory = sqlite3.Row
+                    retry = db.execute("SELECT * FROM idle_task_retry WHERE task_id=?", (task_id,)).fetchone()
+                    if retry:
+                        result.update(dict(retry))
         return result
+
+    def bind_idle_retry(self, task_id, task_hash):
+        """Keep pre-upgrade failures and give their pending alert a stable identity."""
+        with self.open() as db:
+            _ensure_idle_retry_columns(db)
+            db.execute("""UPDATE idle_task_retry SET task_hash=COALESCE(task_hash,?),
+                          episode=COALESCE(episode,?) WHERE task_id=?""", (task_hash, uuid4().hex, task_id))
+
+    def confirm_idle_alert(self, task_id, episode, kind):
+        with self.open() as db:
+            db.execute("UPDATE idle_task_retry SET alerted=? WHERE task_id=? AND episode=?", (kind, task_id, episode))
 
     def list_idle_task_runs(self) -> dict[str, dict]:
         """Expose the latest execution or proposal to the chat adapter."""
@@ -404,7 +430,9 @@ class State:
             for task_id, last_run_at, status, provider, summary in rows
         }
 
-    def record_idle_task_run(self, task_id, at, status, provider, summary):
+    def record_idle_task_run(self, task_id, at, status, provider, summary, *, task_hash=None,
+                             reason=None, blocked=False):
+        attempts = 0
         with self.open() as db:
             if status == "proposed":
                 db.execute("BEGIN IMMEDIATE")
@@ -423,18 +451,27 @@ class State:
                 db.execute("INSERT OR IGNORE INTO idle_task_proposals(task_id,proposed_at) VALUES(?,?)",
                            (task_id, previous[0]))
             if status == "failed":
-                retry = db.execute("SELECT failed_attempts FROM idle_task_retry WHERE task_id=?", (task_id,)).fetchone()
-                attempts = retry[0] + 1 if retry else 1
+                _ensure_idle_retry_columns(db)
+                retry = db.execute("""SELECT failed_attempts,episode,alert_reason,alerted FROM idle_task_retry
+                                      WHERE task_id=? AND failed_attempts>0 AND (task_hash IS NULL OR task_hash=?)""",
+                                   (task_id, task_hash)).fetchone()
+                previous_count, episode, alert_reason, alerted = retry or (0, None, None, None)
+                attempts = previous_count + 1
+                if attempts >= IDLE_FAILURE_LIMIT or blocked:
+                    alert_reason = reason or summary
                 next_retry_at = at + timedelta(hours=2 ** min(attempts - 1, 3))
-                db.execute("""INSERT INTO idle_task_retry VALUES(?,?,?) ON CONFLICT(task_id) DO UPDATE SET
-                    failed_attempts=excluded.failed_attempts, next_retry_at=excluded.next_retry_at""",
-                    (task_id, attempts, next_retry_at.isoformat()))
+                db.execute("""INSERT OR REPLACE INTO idle_task_retry
+                    (task_id,failed_attempts,next_retry_at,task_hash,episode,alert_reason,alerted)
+                    VALUES(?,?,?,?,?,?,?)""", (task_id, attempts, next_retry_at.isoformat(), task_hash,
+                                               episode or uuid4().hex, alert_reason, alerted))
             else:
                 db.execute("DELETE FROM idle_task_retry WHERE task_id=?", (task_id,))
             db.execute("""INSERT INTO idle_task_runs VALUES(?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET
                 last_run_at=excluded.last_run_at, status=excluded.status,
                 provider=excluded.provider, summary=excluded.summary""",
                 (task_id, at.isoformat(), status, provider, summary))
+
+        return attempts
 
     def idle_task_proposed_at(self, task_id):
         rows = self.read("SELECT proposed_at FROM idle_task_proposals WHERE task_id=?",

@@ -25,6 +25,12 @@ uv run hypo-bot up --profile "$profile"
 
 体验后运行 `uv run hypo-bot down --profile "$profile"`，再用独立目录建立个人配置包。
 
+## 切换到真实模型（Pi SDK 1.10.0 / Google AI Ultra 与代理）
+
+1. 在仓库根目录运行 `npm ci --prefix pi_host`，再参考 [Pi 配置示例](config/runtime.pi.example.yaml) 将 `backend: pi`、`pi_auto_start: true` 和 `models` 合入个人配置包的 `runtime.yaml`。
+2. 使用 Google AI Ultra 时，运行 `PI_CODING_AGENT_DIR="$HOME/.config/hypo-agent/pi" pi_host/node_modules/.bin/pi`，在 Pi 中输入 `/login google-ai-ultra`。在 `runtime.yaml` 设置 `auth_path: ~/.config/hypo-agent/pi/auth.json`，让服务使用这份独立登录凭据。把要使用 Ultra 的角色模型改为 `google-ai-ultra/gemini-4-hydrogen`。其余角色若沿用示例中的兼容接口，需另配服务地址和凭据。
+3. 需要代理时，在启动服务的环境中设置 `HYPO_PI_PROXY`，也可以用 `HTTPS_PROXY` 和 `NO_PROXY` 指定代理及直连地址。用个人配置包启动后，先在 Sim 里发一条消息验证回复。
+
 ## 个性化配置
 
 把 [给 AI 的配置采访指南](onboarding/AI_INTERVIEW_GUIDE.md) 直接交给你的 AI 助手（Claude Code、Codex 或 Antigravity），让它按 **1 / 2 / 3 / 4 结构化菜单**逐项问你，帮你完成：
@@ -68,16 +74,22 @@ uv run hypo-bot up --profile "$profile"
 uv run python scripts/service_watchdog.py --dry-run --core-db "$profile/data/core.db"
 ```
 
+## 接入渠道
+
+| 公开零门槛体验（无需仓库邀请） | 受邀协作者私仓渠道 |
+| --- | --- |
+| [Sim 模拟器](#用本机模拟器快速体验) 随基础安装提供，无需账号 | [Hypo-WeChat](https://github.com/HypoxanthineOvO/Hypo-WeChat) 通过[微信适配器](adapters/wechat/README.md) 收发消息和附件 |
+| [Telegram](adapters/telegram/README.md) 配置机器人后独立启动，支持双向收发 | [Hypo-QQ](https://github.com/HypoxanthineOvO/Hypo-QQ) 通过[只读适配器](adapters/qq/README.md) 读取本地 QQ 消息和附件 |
+| [官方 QQ Bot v2](adapters/qqbot/README.md) 使用独立应用，按 OpenID 白名单收发 | |
+
+Hypo-WeChat 和 Hypo-QQ 目前是私有仓库，未受邀访客打开仓库链接会看到 404。可以直接使用左栏的公开渠道体验，官方 QQ Bot 可独立接入。
+
 ## 可选生态插件
 
-基础安装可直接使用本机模拟器。按需安装下列组件，再把接入配置写入外部配置包。
+按需安装下列组件，再把接入配置写入外部配置包。
 
 | 组件 | 用途与接入方式 | 项目或接入文档 |
 | --- | --- | --- |
-| Hypo-WeChat | 从本机服务接入微信事件、附件和助手账号发送能力 | [项目仓库](https://github.com/HypoxanthineOvO/Hypo-WeChat) · [适配器](adapters/wechat/README.md) |
-| Hypo-QQ | 读取本地 QQ 消息与附件。官方机器人可独立接入 | [项目仓库](https://github.com/HypoxanthineOvO/Hypo-QQ) · [只读适配器](adapters/qq/README.md) |
-| 官方 QQ Bot v2 | 独立应用，按 OpenID 白名单收发 | [接入说明](adapters/qqbot/README.md) |
-| Telegram | 双向收发，独立启动 | [接入说明](adapters/telegram/README.md) |
 | Media-Radar | 媒体理解、文章阅读、去重与分享文案 | [接入说明](docs/MEDIA_RADAR_INTEGRATION_NOTES.md) |
 | Hypo-Mail | 提供 IMAP 只读同步、SQLite 归档和附件读取。Hypo-Bot 通过可选 `hypo-mail` CLI 请求账号和同步 | [本机服务](adapters/readonly_real/README.md) |
 | Hypo-Map | 通过独立 CLI 或 stdio MCP 提供地点、路线、天气与个人地点库 | 安装后用 `hypo-map --help` 查看入口，在 Agent 客户端接入 |

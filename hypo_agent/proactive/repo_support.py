@@ -234,16 +234,19 @@ def safe_repo_path(relative: str) -> bool:
     parts = [part.casefold() for part in path.parts]
     return not (
         {"..", ".git", "data-real"}.intersection(parts)
-        or any(part.startswith((".env", "id_rsa", "credentials")) for part in parts)
         or _credential_filename(parts[-1])
     )
 
 
 def _credential_filename(name: str) -> bool:
     return (
-        name.endswith((".pem", ".key", ".p12", ".pfx", ".db"))
-        or ".sqlite" in name
-        or name in {"secrets.yml", "secrets.yaml", "secrets.json", "secrets.toml"}
+        name.endswith((".pem", ".key", ".p12", ".pfx", ".kdbx", ".db", ".sqlite", ".sqlite3",
+                       ".sqlite-wal", ".sqlite-shm", ".sqlite3-wal", ".sqlite3-shm", ".db-wal", ".db-shm"))
+        or name == ".env"
+        or (name.startswith(".env.") and not name.endswith((".example", ".sample", ".template")))
+        or name in {"id_rsa", "id_rsa.pub", "id_ed25519", "id_ecdsa", "credentials",
+                    "credentials.json", "credentials.yaml", "credentials.yml", "credentials.toml",
+                    "secrets.yml", "secrets.yaml", "secrets.json", "secrets.toml"}
     )
 
 

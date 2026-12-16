@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
+import sqlite3
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -10,16 +11,18 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
-from hypo_agent.ops_notify import DeliveryResult
+from hypo_agent.console.ops_events import owner_text
+from hypo_agent.ops_notify import DeliveryResult, OpsNotifier
+from hypo_agent.schema import OpsEventRequest, OpsEventResponse
 from hypo_agent.config.models import ClassmateProjectAuditRule, IdleSchedulerConfig, IdleTaskSpec, LlmProviderConfig
 from hypo_agent.config.project_paths import _is_specific_project_root
 from hypo_agent.duty import Duty
-from hypo_agent.proactive import llm
+from hypo_agent.proactive import branch_worker, llm
 from hypo_agent.proactive.active_audit import discover_repos, run_active_audit
 from hypo_agent.proactive.branch_worker import BranchResult, run_branch_worker
 from hypo_agent.proactive.classmate_audit import collect_project_evidence, run_classmate_audit
 from hypo_agent.proactive.idle_scheduler import (
-    _in_quiet_hours, _notify_report, _run_codex_cli_task, evaluate_pools, match_task_pools, run_idle_scheduler,
+    _validate_readonly_report, _in_quiet_hours, _notify_report, _run_codex_cli_task, evaluate_pools, match_task_pools, run_idle_scheduler,
 )
 from hypo_agent.proactive.repo_support import run_codex_bypass, safe_repo_path
 from hypo_agent.proactive.idle_tasks_doc import parse_idle_tasks_markdown, render_idle_tasks_markdown
@@ -32,8 +35,24 @@ CODEX = {"codex_cpa": LlmProviderConfig(kind="openai_compat", base_url="https://
 
 @pytest.fixture
 def project_test_root():
+    # Keep the simulated user independent of the real account owning TMPDIR.
     with TemporaryDirectory(prefix="hypo-proj-test-", dir="/tmp") as directory:
         yield Path(directory)
+
+
+def readonly_cli(tmp_path, report="检查了项目，未发现异常"):
+    binary = tmp_path / "codex-readonly"
+    binary.write_text("""#!/bin/sh
+set -eu
+cat >/dev/null
+while [ "$1" != --model ]; do shift; done
+model=$2
+[ ! -f "$(dirname "$0")/$model.broken" ] || exit 1
+while [ "$1" != --output-last-message ]; do shift; done
+cat > "$2" <<'REPORT'
+""" + report + "\nREPORT\n")
+    binary.chmod(0o700)
+    return str(binary)
 
 
 def git(repo, *args, date=None):
@@ -72,7 +91,7 @@ class Services:
         self.now = now
         self.findings = findings or []
         self.models = {**CODEX, "fixture": LlmProviderConfig(kind="openai_compat", base_url="https://model.example.test/v1")}
-        self.notifier = SimpleNamespace(deliver=AsyncMock(return_value=DeliveryResult(True, True)))
+        self.notifier = SimpleNamespace(deliver=AsyncMock(return_value=DeliveryResult(True, True, alerted=True)))
         self.sender = AsyncMock(return_value=True)
         self.requests = []
         self.model_calls = []
@@ -128,14 +147,15 @@ async def test_quiet_hours_skip_only_owner_proposals(tmp_path):
                        tasks=[task("manual", approval="propose", required_pools=["static"]),
                               task("oracle_bone", required_pools=["available"])],
                        pool_policies={
-                           "available": {"any_time_min_remaining": 50, "model_spec": "fixture/work"},
-                           "audit": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/work"},
+                           "available": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/work"},
+                           "audit": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/audit"},
                            "static": {"any_time_min_remaining": 50, "tier": "primary", "propose_only": True},
                            "dynamic": {"near_reset_hours": 24, "near_reset_min_remaining": 30,
                                        "tier": "primary", "propose_only": True},
                            "checkin": {"tier": "primary", "use_pace_surplus": True, "mid_cycle_ask_min_slack": 10},
                        }, dynamic_propose={"enabled": True, "matcher_model": "fixture/matcher"},
                        active_audit={"enabled": True, "model": "codex_cpa/audit", "explicit_repos": [str(repo)]})
+    config.prototype_codex_binary = readonly_cli(tmp_path)
     services = Services({"available": 100, "audit": 100, "static": 100, "dynamic": 20, "checkin": 72}, findings=[FINDING])
 
     result = await services.run(config)
@@ -148,7 +168,7 @@ async def test_quiet_hours_skip_only_owner_proposals(tmp_path):
     state = State(config.state_db_path)
     assert state.idle_task_last_run("manual") is None
     assert state.idle_task_last_run("oracle_bone")["status"] == "done"
-    assert [body["model"] for body in services.model_calls] == ["work", "audit"]
+    assert [body["model"] for body in services.model_calls] == ["audit"]
     assert [call.kwargs["topic"] for call in services.notifier.deliver.await_args_list] == ["content", "content"]
     assert "## 留言\n\n- [P1]" in (repo / "BOARD.md").read_text()
 
@@ -161,26 +181,22 @@ async def test_quiet_hours_skip_only_owner_proposals(tmp_path):
 async def test_live_clock_crosses_quiet_hours_before_all_owner_sends(tmp_path, monkeypatch, through_duty):
     before = NIGHT - timedelta(seconds=1)
     after = NIGHT + timedelta(seconds=1)
-    current = before
     config = config_at(tmp_path, propose_quiet_start_hour=23, propose_quiet_end_hour=9, max_tasks_per_run=3,
                        tasks=[task("work", required_pools=["work"]),
                               task("manual", approval="propose", required_pools=["static"])],
                        pool_policies={
-                           "work": {"any_time_min_remaining": 50, "model_spec": "fixture/work"},
+                           "work": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/work"},
                            "static": {"any_time_min_remaining": 50, "propose_only": True},
                            "dynamic": {"near_reset_hours": 24, "near_reset_min_remaining": 30, "propose_only": True},
                            "checkin": {"tier": "primary", "use_pace_surplus": True, "mid_cycle_ask_min_slack": 10},
                        }, dynamic_propose={"enabled": True, "matcher_model": "fixture/matcher"})
+    config.prototype_codex_binary = readonly_cli(tmp_path)
     services = Services({"work": 100, "static": 100, "dynamic": 20, "checkin": 72}, now=before)
 
-    def handle(request):
-        nonlocal current
-        reply = services.handle(request)
-        if request.url.path.endswith("/chat/completions"):
-            current = after
-        return reply
+    def clock():
+        return after if any((tmp_path / "idle-reports").glob("*.md")) else before
 
-    transport = httpx.MockTransport(handle)
+    transport = httpx.MockTransport(services.handle)
     if through_duty:
         calls = []
         audit_rules = [ClassmateProjectAuditRule(person_id="fixture", name="Fixture")]
@@ -200,15 +216,15 @@ async def test_live_clock_crosses_quiet_hours_before_all_owner_sends(tmp_path, m
         health = {}
         ctx = SimpleNamespace(config=SimpleNamespace(current=snapshot, directory=tmp_path / "config"),
                               gate=SimpleNamespace(meta_get=health.get, meta_put=health.__setitem__),
-                              store=SimpleNamespace(db_path=None), now=lambda: current)
+                              store=SimpleNamespace(db_path=None), now=clock)
         duty = Duty(ctx)
         await duty.dispatch_proactive(SimpleNamespace(payload={"type": "idle_scheduler"}, bat_id="fixture"))
         await duty.proactive_jobs["idle_scheduler"]
         result, = calls
     else:
-        result = await run_idle_scheduler(config, services.models, clock=lambda: current,
+        result = await run_idle_scheduler(config, services.models, clock=clock,
                                           sender=services.sender, http_transport=transport)
-    assert [call["model"] for call in services.model_calls] == ["work", "matcher", "matcher"]
+    assert [call["model"] for call in services.model_calls] == ["matcher", "matcher"]
     services.sender.assert_not_awaited()
     assert result["proposed"] == result["checkins"] == result["dynamic_proposed"] == []
     state = State(config.state_db_path)
@@ -222,9 +238,10 @@ async def test_oracle_bone_runs_first_and_same_pool_proposal_is_suppressed(tmp_p
     path = tmp_path / "idle-tasks.md"
     path.write_text(render_idle_tasks_markdown([task("manual", approval="propose"), task("oracle_bone")]))
     config = config_at(tmp_path, max_tasks_per_run=limit, tasks_file=str(path), pool_policies={
-        "spare": {"any_time_min_remaining": 50, "model_spec": "fixture/work"},
+        "spare": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/work"},
         "propose_pool": {"any_time_min_remaining": 50, "propose_only": True, "priority_boost": 500},
     })
+    config.prototype_codex_binary = readonly_cli(tmp_path)
     services = Services({"spare": 100}, now=DAY)
     result = await services.run(config)
     assert [row["task_id"] for row in result["executed"]] == ["oracle_bone"]
@@ -419,7 +436,7 @@ async def test_branch_worker_resumes_after_source_head_advances(tmp_path):
 
 @pytest.mark.parametrize("location", ["untracked", "staged", "unstaged", "committed",
                                       "staged_multiline", "committed_multiline"])
-async def test_branch_worker_quarantines_additions_and_preserves_clone(tmp_path, location):
+async def test_branch_worker_imports_fixture_assignments(tmp_path, location):
     repo = make_repo(tmp_path / "source")
     fixture_value = "fixture-" + "synthetic-value"
     assignment = "token=\n" if location.endswith("_multiline") else "token="
@@ -436,25 +453,21 @@ async def test_branch_worker_quarantines_additions_and_preserves_clone(tmp_path,
         if location.startswith("committed"):
             git(cwd, "commit", "-m", "Fixture edit")
         if location.startswith("staged"):
-            (cwd / name).write_bytes((repo / name).read_bytes())
+            (cwd / "extra.py").write_text("extra = True")
         return json.dumps({"tests_passed": True, "commit_message": "Host commit",
-                           "test_summary": "Test failed previously, passed on retry. " + fixture_value})
+                           "test_summary": "Test failed previously, passed on retry. " + file_line})
 
     result = await run_branch_worker(prototype, {"model_spec": "codex_cpa/model"}, config, NIGHT,
                                      providers=CODEX, runner=execute)
-    assert result.status == "failed" and "含疑似密钥" in result.failures[0]
-    assert not result.branch and not result.commit and not git(repo, "branch", "--list", "idle/*")
-    blob = subprocess.check_output(["git", "hash-object", "--stdin"], input=(file_line + "\n").encode()).strip()
-    assert subprocess.run(["git", "-C", str(repo), "cat-file", "-e", blob.decode()],
-                          stderr=subprocess.DEVNULL).returncode != 0
+    assert result.status == "done" and result.branch == "idle/proto"
+    assert git(repo, "show", f"{result.branch}:{name}") == file_line
     assert git(repo, "rev-parse", "HEAD") == head
-    assert Path(result.worktree, name).is_file()
-    assert f"{name}:1" in result.report and fixture_value not in result.report
+    assert fixture_value not in result.report
     assert "passed on retry" in result.report
 
 
 @pytest.mark.parametrize("action", ["delete", "append", "rename", "restore_in_later_commit"])
-async def test_branch_worker_scans_commit_history_and_preserves_source_head(tmp_path, action):
+async def test_branch_worker_imports_commit_history_and_preserves_source_head(tmp_path, action):
     repo = make_repo(tmp_path / "source")
     path = repo / "main.py"
     sample = "token=" + "fixture-" + "synthetic-value"
@@ -483,22 +496,21 @@ async def test_branch_worker_scans_commit_history_and_preserves_source_head(tmp_
                                      {"model_spec": "codex_cpa/model"}, config_at(tmp_path), NIGHT,
                                      providers=CODEX, runner=execute)
     assert Path(result.worktree).name == "proto"
-    if action == "restore_in_later_commit":
-        assert result.status == "failed" and not result.branch
-        assert "含疑似密钥" in result.report
-    else:
-        assert result.status == "done" and result.branch == "idle/proto"
+    assert result.status == "done" and result.branch == "idle/proto"
     assert git(repo, "log", "-1", "--format=%s") == "Concurrent source change"
     assert sample not in result.report
 
 
-@pytest.mark.parametrize("name", [".env.dev", "tls/host.pem", "tls/host.key", "tls/host.p12", "host.pfx", "id_rsa.pub",
+@pytest.mark.parametrize("name", [".env", ".env.local", "../x", "/x", ".git/config", "pw.kdbx", "x.sqlite", "x.sqlite3",
+                                  ".env.deploy.local", ".env.stage", ".env.dev", "tls/host.pem", "tls/host.key", "tls/host.p12", "host.pfx", "id_rsa.pub",
                                   "local.sqlite-wal", "core.db", "credentials.json", "secrets.yaml", "data-real/a.py"])
 def test_credential_paths_are_excluded(name):
     assert not safe_repo_path(name)
 
 
-@pytest.mark.parametrize("name", ["apikey.go", "tokenizer.py", "keyboard.ts", "secret_scan.py"])
+@pytest.mark.parametrize("name", ["apikey.go", "tokenizer.py", "keyboard.ts", "secret_scan.py",
+                                  ".env.example", ".env.sample", ".env.qa.template", ".env.test.example",
+                                  "tests/credentials_fixture.py", "tests/schema.sqlite.sql"])
 def test_source_paths_are_allowed(name):
     assert safe_repo_path(name)
 
@@ -544,13 +556,13 @@ async def test_branch_worker_requires_verified_tests_and_preserves_failures(tmp_
         if external_commit:
             git(cwd, "add", "new.py")
             git(cwd, "commit", "-m", "External fixture edit")
-        return json.dumps({"verdict": "ready_to_merge", "commit_message": "Host commit", **handoff})
+        return json.dumps({"verdict": " ready_to_merge ", "commit_message": "Host commit", **handoff})
 
     result = await run_branch_worker(prototype, {"model_spec": "codex_cpa/model"}, config_at(tmp_path), NIGHT,
                                      providers=CODEX, runner=execute)
     assert result.status == "failed" and failure in result.failures[0]
-    assert git(repo, "rev-parse", "HEAD") == head and not result.branch and not result.commit
-    assert not git(repo, "branch", "--list", "idle/*")
+    assert git(repo, "rev-parse", "HEAD") == head and result.branch == "idle/proto"
+    assert git(repo, "rev-parse", result.branch) == result.commit
     assert (Path(result.worktree) / "new.py").read_text() == "fixture = True\n"
     assert handoff.get("test_summary", "") in result.report
 
@@ -619,6 +631,7 @@ async def test_active_audit_does_not_borrow_quota_from_unrelated_pool(tmp_path, 
         "codex": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/work"},
         "glm": {"any_time_min_remaining": 50, "model_spec": "fixture/glm"},
     }, active_audit={"enabled": True, "model": "codex_cpa/audit", "explicit_repos": [str(repo)]})
+    config.prototype_codex_binary = readonly_cli(tmp_path)
     services = Services({"glm": 100, **({} if codex_state == "missing" else {"codex": 100})}, findings=[FINDING])
     if codex_state == "reserved":
         State(config.state_db_path).set_quota_lease("codex", mode="reserved", until_at=DAY, at=NIGHT)
@@ -626,7 +639,8 @@ async def test_active_audit_does_not_borrow_quota_from_unrelated_pool(tmp_path, 
         config.tasks = [task("work", required_pools=["codex"])]
     result = await services.run(config)
     assert result["audits"] == [] and not (repo / "BOARD.md").exists()
-    assert [call["model"] for call in services.model_calls] == (["work"] if codex_state == "handled" else [])
+    assert not services.model_calls
+    assert bool(result["executed"]) == (codex_state == "handled")
 
 
 @pytest.mark.parametrize("path", ["/", "/home", "/home/researcher", "/Users/researcher"])
@@ -714,6 +728,10 @@ async def test_classmate_audit_sends_only_bounded_authorized_evidence(tmp_path, 
     assert payload == [{"project": "1/project", "files": {"app.py": "def psnr():\n    return 0\n"},
                         "large_directories": {"datasets": 128 * 1024 * 1024}}]
     assert "[P0]" in services.notifier.deliver.await_args.kwargs["plain_text"]
+    rules[0].project_roots.append(str(project_test_root / "missing"))
+    partial = await services.run(config, at=NIGHT + timedelta(hours=72), classmate_audit_rules=rules)
+    assert partial["status"] == partial["executed"][0]["status"] == "partial"
+    assert not (await services.run(config, at=NIGHT + timedelta(hours=76), classmate_audit_rules=rules))["executed"]
 
 
 async def test_idle_model_failover_and_task_backoff(tmp_path):
@@ -721,27 +739,21 @@ async def test_idle_model_failover_and_task_backoff(tmp_path):
         tmp_path, tasks=[task("first", required_pools=["exampleprovider-go", "codex"], cooldown_hours=168),
                          task("second", required_pools=["spare"])],
         pool_policies={
-            "exampleprovider-go": {"any_time_min_remaining": 50, "model_spec": "fixture/exampleprovider", "priority_boost": 100},
-            "codex": {"any_time_min_remaining": 50, "model_spec": "fixture/codex"},
-            "spare": {"any_time_min_remaining": 50, "model_spec": "fixture/spare"},
+            "exampleprovider-go": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/exampleprovider", "priority_boost": 100},
+            "codex": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/codex"},
+            "spare": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/spare"},
         },
     )
+    config.prototype_codex_binary = readonly_cli(tmp_path)
     services = Services({"exampleprovider-go": 100, "codex": 100, "spare": 100})
-    original = services.handle
-    broken = {"exampleprovider"}
+    (tmp_path / "exampleprovider.broken").touch()
 
-    def handle(request):
-        if request.url.path != "/api/subscriptions" and json.loads(request.content)["model"] in broken:
-            return httpx.Response(503)
-        return original(request)
-
-    services.handle = handle
     result = await services.run(config)
     assert [row["pool_id"] for row in result["pool_failures"]] == ["exampleprovider-go"]
     assert result["executed"][0]["pool_id"] == "codex" and result["status"] == "ok"
 
     config.state_db_path = str(tmp_path / "retry.db")
-    broken.add("codex")
+    (tmp_path / "codex.broken").touch()
     result = await services.run(config)
     assert [(row["task_id"], row["status"]) for row in result["executed"]] == [("first", "failed"), ("second", "done")]
     state = State(config.state_db_path)
@@ -751,7 +763,7 @@ async def test_idle_model_failover_and_task_backoff(tmp_path):
     last = state.idle_task_last_run("first")
     assert last["failed_attempts"] == 2
     assert last["next_retry_at"] == (NIGHT + timedelta(hours=3)).isoformat()
-    broken.remove("codex")
+    (tmp_path / "codex.broken").rename(tmp_path / "codex.recovered")
     await services.run(config, at=NIGHT + timedelta(hours=3))
     assert state.idle_task_last_run("first")["status"] == "done"
 
@@ -759,7 +771,8 @@ async def test_idle_model_failover_and_task_backoff(tmp_path):
 async def test_idle_proposals_have_separate_dedup_window_and_do_not_block_work(tmp_path):
     manual = task("proposed_task", approval="propose", required_pools=["pool"], cooldown_hours=168)
     config = config_at(tmp_path, tasks=[manual],
-                       pool_policies={"pool": {"any_time_min_remaining": 50, "model_spec": "fixture/work"}})
+                       pool_policies={"pool": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/work"}})
+    config.prototype_codex_binary = readonly_cli(tmp_path)
     services = Services({"pool": 100})
     assert (await services.run(config))["proposed"]
     assert not (await services.run(config, at=NIGHT + timedelta(hours=24)))["proposed"]
@@ -804,8 +817,8 @@ async def test_branch_worker_imports_commit_on_worker_timeout(tmp_path):
     result = await run_branch_worker(task("proto", kind="prototype", repo_path=str(repo)),
                                      {"model_spec": "codex_cpa/model"}, config_at(tmp_path), NIGHT,
                                      providers=CODEX, runner=execute)
-    assert "执行器报告超时" in result.failures[0] and not result.branch
-    assert not git(repo, "branch", "--list", "idle/*")
+    assert "执行器报告超时" in result.failures[0] and result.status == "failed"
+    assert git(repo, "show", "idle/proto:main.py") == "# saved before timeout"
     assert git(Path(result.worktree), "show", "HEAD:main.py") == "# saved before timeout"
 
 
@@ -833,7 +846,7 @@ async def test_scheduler_records_and_reports_cancelled_prototype(tmp_path, monke
         await run
     branch = "idle/proto"
     clone = Path(config.prototype_worktree_root) / "proto"
-    assert not git(repo, "branch", "--list", "idle/*")
+    assert git(repo, "show", f"{branch}:main.py") == "# saved before shutdown"
     assert git(clone, "show", f"{branch}:main.py") == "# saved before shutdown"
     assert State(config.state_db_path).idle_task_last_run("proto")["status"] == "failed"
     assert branch in services.notifier.deliver.await_args.kwargs["plain_text"]
@@ -888,7 +901,7 @@ async def test_active_audit_can_use_an_explicit_quota_pool_for_the_override_mode
     assert [call["model"] for call in services.model_calls] == ["audit"]
 
 
-@pytest.mark.parametrize("outcome", ["fixed", "secret", "invalid", "exit", "timeout"])
+@pytest.mark.parametrize("outcome", ["fixed", "secret", "unsafe_path", "invalid", "exit", "timeout"])
 async def test_active_coding_audit_imports_verified_fix_or_exposes_failure(tmp_path, outcome):
     repo = make_repo(tmp_path / "audit.target")
     (repo / "BOARD.md").write_text("# 协作板\n\n## 留言\n")
@@ -914,6 +927,7 @@ async def test_active_coding_audit_imports_verified_fix_or_exposes_failure(tmp_p
            "git add credentials.py\ngit commit -qm 'Accidental secret'\ngit rm -q credentials.py\n"
            if outcome == "secret" else "")
         + "python3 -B -c 'from main import main; assert main() == 1'\n"
+        + ("touch session.db && git add session.db\n" if outcome == "unsafe_path" else "")
         + "git add main.py\ngit commit -qm 'Fix return value'\n"
         + f"cat <<'VERDICT'\n{json.dumps(reply, ensure_ascii=False)}\nVERDICT\n"
     )
@@ -926,7 +940,7 @@ async def test_active_coding_audit_imports_verified_fix_or_exposes_failure(tmp_p
     branch = "idle/audit-audit.target"
     assert git(repo, "rev-parse", "HEAD") == head
     assert git(Path(config.prototype_worktree_root) / "audit-audit.target", "branch", "--show-current") == branch
-    if outcome == "fixed":
+    if outcome in {"fixed", "secret"}:
         assert audit.status == "recorded"
         assert all(term in audit.report for term in (branch, "main.py:2", "1 项通过", "建议合并", str(repo / "BOARD.md")))
         assert git(repo, "show", f"{branch}:main.py") == replacement.strip()
@@ -934,7 +948,7 @@ async def test_active_coding_audit_imports_verified_fix_or_exposes_failure(tmp_p
         assert audit.status == "failed"
         assert git(repo, "branch", "--list", branch) == ""
         assert fixture_value not in audit.report
-        expected = {"secret": "含疑似密钥", "invalid": "解析失败", "exit": "actual CLI error", "timeout": "超过 1 秒"}
+        expected = {"unsafe_path": "session.db", "invalid": "解析失败", "exit": "actual CLI error", "timeout": "超过 1 秒"}
         assert expected[outcome] in audit.failure and expected[outcome] in audit.report
 
 
@@ -955,21 +969,27 @@ def test_classmate_snapshot_follows_registered_symlink_through_search_only_paren
         parent.chmod(0o700)
 
 
-@pytest.mark.parametrize("has_bug", [True, False])
-async def test_classmate_coding_audit_reports_only_verified_project_findings(tmp_path, has_bug):
+@pytest.mark.parametrize(("has_bug", "errors"), [(True, []), (False, []), (True, ["remote unreadable"]),
+                                                    (False, ["remote unreadable"])])
+async def test_classmate_coding_audit_reports_only_verified_project_findings(tmp_path, monkeypatch, has_bug, errors):
+    host = "lab-node" if errors and not has_bug else "fixture-host"
+    monkeypatch.setattr("hypo_agent.proactive.classmate_audit.socket.gethostname", lambda: host + ".example")
+    local = [host, host + "-ops", host + "-personal", "local", "localhost"]
     root = tmp_path / "lab"
     root.mkdir()
     (root / "metric.py").write_text("def metric(x): return 0\n")
     binary = tmp_path / "codex-fixture"
     verdict = {
-        "status": "done" if has_bug else "skipped",
-        "findings": [{"severity": "P1", "project": str(root), "machine": "lab-host", "path": "metric.py", "line": 1,
+        "status": ("failed" if has_bug else "partial") if errors else "done" if has_bug else "skipped",
+        "findings": [{"severity": "P1", "project": str(root), "machine": "fixture-host-ops", "path": "metric.py", "line": 1,
                       "evidence": "对任意输入都返回零", "impact": "实验无法区分", "suggested_fix": "按样本计算"}] if has_bug else [],
-        "errors": [],
+        "errors": errors,
     }
     binary.write_text(
         "#!/bin/sh\nset -eu\n"
         'prompt=$(cat)\n'
+        'printf "%s" "$prompt" | grep -Fq "禁止对本机别名执行 ssh"\n'
+        f"""printf "%s" "$prompt" | grep -Fq '"local_machines": {json.dumps(local)}'\n"""
         'printf "%s" "$prompt" | grep -Fq "仅在登记的机器及项目根目录内读取有关代码和配置"\n'
         'printf "%s" "$prompt" | grep -q "仅通过部署方授权的凭据来源注入子进程"\n'
         'printf "%s" "$prompt" | grep -Fq "禁止打印凭据或将凭据写入命令参数、日志或报告"\n'
@@ -977,13 +997,17 @@ async def test_classmate_coding_audit_reports_only_verified_project_findings(tmp
         f"cat <<'VERDICT'\n{json.dumps(verdict, ensure_ascii=False)}\nVERDICT\n"
     )
     binary.chmod(0o700)
-    rules = [ClassmateProjectAuditRule(person_id="peer", name="同门", project_roots=[str(root)], machines=["lab-host"]),
+    rules = [ClassmateProjectAuditRule(person_id="peer", name="同门", project_roots=[str(root)],
+                                        machines=[*local, "lab", "lab-ops", "remote"]),
              ClassmateProjectAuditRule(person_id="excluded", name="out-of-scope-name", allow_idle_scan=False)]
     result = await run_classmate_audit(rules, "codex_cpa/audit", CODEX, codex_binary=str(binary),
                                        worktree_root=tmp_path / "audit", timeout_s=3)
     if has_bug:
-        assert result.status == "done"
+        assert result.status == ("partial" if errors else "done")
+        assert all(error in result.report for error in errors)
         assert all(term in result.report for term in ("[P1]", "同门", "metric.py:1", "实验无法区分", "按样本计算"))
+    elif errors:
+        assert result.status == "failed" and errors[0] in result.report
     else:
         assert result.status == "skipped" and not result.report
     assert (root / "metric.py").read_text() == "def metric(x): return 0\n"
@@ -1059,3 +1083,310 @@ echo '{"response":"completed"}'
 async def test_idle_report_accepts_archive_only():
     notifier = SimpleNamespace(deliver=AsyncMock(return_value=DeliveryResult(False, True, tg_required=False)))
     assert await _notify_report(notifier, topic="idle", text="巡检完成", key="archive")
+
+
+async def test_branch_preserves_wrong_directory_and_skips_unsafe_staging(tmp_path):
+    repo = make_repo(tmp_path / "repo")
+    config = config_at(tmp_path)
+    prototype = task("proto", kind="prototype", repo_path=str(repo))
+
+    async def execute(argv, cwd, prompt, timeout):
+        (cwd / ".env.example").write_text("placeholder")
+        git(cwd, "add", ".env.example")
+        git(cwd, "commit", "-m", "Add example")
+        (cwd / ".env.local").write_text("private fixture")
+        return json.dumps({"verdict": "in_progress"})
+
+    result = await run_branch_worker(prototype, {"model_spec": "codex_cpa/model"}, config, NIGHT,
+                                     providers=CODEX, runner=execute)
+    assert result.status == "failed" and "未自动提交" in result.failures[0]
+    assert git(repo, "show", "idle/proto:.env.example") == "placeholder"
+    clone = Path(result.worktree)
+    assert git(clone, "status", "--porcelain") == "?? .env.local"
+    git(clone, "switch", "-c", "other")
+    again = await run_branch_worker(prototype, {"model_spec": "codex_cpa/model"}, config, DAY,
+                                    providers=CODEX, runner=execute)
+    assert again.status == "failed" and "保留现场" in again.report
+    assert (clone / ".env.local").read_text() == "private fixture"
+
+
+@pytest.mark.parametrize("text", ["<｜DSML｜function_calls>", "<|DSML|invoke>", "<tool_call>", "<function_calls>",
+                                  "<tool_use>", "</tool_use>", "巡检开始。", "正在检查…",
+                                  "收到，我会先检查仓库，稍后回复。", "我先核对一下配置和日志。",
+                                  "**[执行只读巡检]** 将逐项核对。", "巡检开始，稍后给出结论。"])
+async def test_readonly_rejects_incomplete_cli_reports_and_never_uses_text_pool(tmp_path, text):
+    config = config_at(tmp_path, tasks=[task("inspect")], prototype_codex_binary=readonly_cli(tmp_path, text),
+                       pool_policies={
+                           "exampleprovider-go": {"any_time_min_remaining": 50, "model_spec": "fixture/go", "priority_boost": 99},
+                           "codex": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/work"},
+                       })
+    services = Services({"exampleprovider-go": 100})
+    assert not (await services.run(config))["executed"]
+    services.pools["codex"] = 100
+    result = await services.run(config)
+    assert result["status"] == "failed" and result["executed"][0]["pool_id"] == "codex"
+    assert State(config.state_db_path).idle_task_last_run("inspect")["status"] == "failed"
+    assert not services.model_calls
+
+
+async def test_idle_retry_stops_at_three_uses_finish_time_and_resets(tmp_path):
+    config = config_at(tmp_path, tasks=[task("inspect")], prototype_codex_binary=readonly_cli(tmp_path, "正在检查"),
+                       pool_policies={"codex": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/work"}})
+    services = Services({"codex": 100})
+    state = State(config.state_db_path)
+    finish = NIGHT + timedelta(hours=4)
+    assert (await services.run(config, clock=lambda: finish))["status"] == "failed"
+    assert state.idle_task_last_run("inspect")["next_retry_at"] == (finish + timedelta(hours=1)).isoformat()
+    assert not (await services.run(config, at=finish))["executed"]
+    for hours in (1, 3):
+        assert (await services.run(config, at=finish + timedelta(hours=hours)))["status"] == "failed"
+    assert not (await services.run(config, at=finish + timedelta(days=2)))["executed"]
+    services.notifier.deliver.assert_awaited_once()
+    alert = services.notifier.deliver.await_args.kwargs
+    assert alert["severity"] == "alert" and "连续失败 3 次" in alert["plain_text"]
+    assert "没有巡检结论" in alert["plain_text"]
+    config.tasks[0].prompt = "检查更新后的文件"
+    await services.run(config, at=finish + timedelta(hours=4))
+    assert state.idle_task_last_run("inspect")["failed_attempts"] == 1
+    with state.open() as db:
+        db.execute("UPDATE idle_task_retry SET failed_attempts=0")
+    config.prototype_codex_binary = readonly_cli(tmp_path)
+    assert (await services.run(config, at=finish + timedelta(hours=4)))["executed"][0]["status"] == "done"
+    assert services.notifier.deliver.await_args.kwargs["severity"] == "info"
+
+
+@pytest.mark.parametrize("verdict", ["blocked", "ready_to_merge"])
+async def test_idle_decisions_reach_ops_once_per_reason(tmp_path, verdict):
+    repo = make_repo(tmp_path / "repo")
+    binary = tmp_path / "codex"
+    reply = {"verdict": f" {verdict} ", "headline": "修复了空返回", "tests_passed": True,
+             "verification": "1 项通过", "gaps": ["需要确认旧数据是否保留"] if verdict == "blocked" else []}
+    binary.write_text("#!/bin/sh\nset -eu\ncat >/dev/null\necho 'result = 1' > main.py\n"
+                      f"cat <<'REPORT'\n{json.dumps(reply)}\nREPORT\n")
+    binary.chmod(0o700)
+    config = config_at(tmp_path, prototype_auto_branch=True, prototype_codex_binary=str(binary),
+                       tasks=[task("proto", kind="prototype", repo_path=str(repo), cooldown_hours=1)],
+                       pool_policies={"codex": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/work"}})
+    services = Services({"codex": 100})
+    alerts = []
+
+    def archive(request):
+        assert request.url.path == "/v1/console/ops-events"
+        body = OpsEventRequest.model_validate_json(request.content)
+        if body.severity == "alert":
+            alerts.append(owner_text(body.text, body.source_label, body.notice))
+        receipt = OpsEventResponse(evt_id="evt_fixture", bat_id="bat_fixture", alerted=body.severity == "alert")
+        return httpx.Response(200, json=receipt.model_dump())
+
+    (tmp_path / "channels.yaml").write_text("channels: [{id: tg, enabled: false}]")
+    services.notifier = OpsNotifier(config_dir=tmp_path, ledger_path=tmp_path / "ledger.db",
+                                    transport=httpx.MockTransport(archive),
+                                    env={"HYPO_CONSOLE_TOKEN": "fixture", "HYPO_AGENT_CORE_URL": "https://core.test",
+                                         "HYPO_TELEGRAM_TOPICS_FILE": str(tmp_path / "unused")})
+    for at in (NIGHT, DAY):
+        result = await services.run(config, at=at)
+        assert result["executed"][0]["branch"] == "idle/proto"
+        assert result["status"] == ("failed" if verdict == "blocked" else "ok")
+    message, = alerts
+    assert ("旧数据是否保留" if verdict == "blocked" else "是否合并") in message
+    assert "main.py" not in message
+
+
+async def test_idle_failed_child_without_reason_fails_round(tmp_path, monkeypatch):
+    config = config_at(tmp_path, tasks=[task("proto", kind="prototype", repo_path=str(tmp_path))],
+                       prototype_auto_branch=True,
+                       pool_policies={"codex": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/work"}})
+    monkeypatch.setattr("hypo_agent.proactive.idle_scheduler.run_branch_worker",
+                        AsyncMock(return_value=BranchResult("failed", "未完成")))
+    result = await Services({"codex": 100}).run(config)
+    assert result["status"] == "failed" and result["failures"] == ["idle_task_failed"]
+
+
+async def test_legacy_retry_limit_binds_existing_failures_until_prompt_changes(tmp_path):
+    config = config_at(tmp_path, tasks=[task("inspect")], prototype_codex_binary=readonly_cli(tmp_path),
+                       pool_policies={"codex": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/work"}})
+    with sqlite3.connect(config.state_db_path) as db:
+        db.execute("CREATE TABLE idle_task_retry(task_id TEXT PRIMARY KEY, failed_attempts INTEGER, next_retry_at TEXT)")
+        db.execute("INSERT INTO idle_task_retry VALUES('inspect',25,?)", (NIGHT.isoformat(),))
+        db.execute("CREATE TABLE idle_task_runs(task_id TEXT PRIMARY KEY,last_run_at TEXT,status TEXT,provider TEXT,summary TEXT)")
+        db.execute("INSERT INTO idle_task_runs VALUES('inspect',?,'failed','codex','未完成检查')", (NIGHT.isoformat(),))
+    services = Services({"codex": 100}, now=DAY)
+    assert not (await services.run(config, dry_run=True))["executed"]
+    services.notifier.deliver.assert_not_awaited()
+    for _ in range(2):
+        assert not (await services.run(config))["executed"]
+    services.notifier.deliver.assert_awaited_once()
+    assert "连续失败 25 次" in services.notifier.deliver.await_args.kwargs["plain_text"]
+    config.tasks[0].prompt = "改查项目目录"
+    assert (await services.run(config))["executed"][0]["status"] == "done"
+    assert not State(config.state_db_path).read("SELECT * FROM idle_task_retry")
+
+
+@pytest.mark.parametrize("text", ["审计确认 `<tool_use>` 和 `</tool_use>` 是文档中的示例。",
+                                  "收到，检查了 12 条记录。", "我先看了 src/app.py，入口缺少校验。",
+                                  "巡检开始后已完成，未发现异常。", "处理器会拒绝 `<｜DSML｜`。"])
+def test_readonly_accepts_findings_and_quoted_tags(text):
+    _validate_readonly_report(text)
+
+
+@pytest.mark.parametrize("change", ["add", "modify", "delete", "transient"])
+async def test_import_checks_paths_in_each_commit_except_deletions(tmp_path, change):
+    repo = make_repo(tmp_path / "repo")
+    if change in {"modify", "delete"}:
+        (repo / ".env").write_text("baseline")
+        git(repo, "add", ".env")
+        git(repo, "commit", "-m", "Baseline")
+
+    async def execute(argv, cwd, prompt, timeout):
+        if change != "delete":
+            (cwd / ".env").write_text("fixture")
+            git(cwd, "add", ".env")
+            git(cwd, "commit", "-m", "Update")
+        if change in {"delete", "transient"}:
+            git(cwd, "rm", ".env")
+            git(cwd, "commit", "-m", "Remove")
+        return json.dumps({"verdict": "in_progress"})
+
+    result = await run_branch_worker(task("proto", kind="prototype", repo_path=str(repo)),
+                                     {"model_spec": "codex_cpa/model"}, config_at(tmp_path), NIGHT,
+                                     providers=CODEX, runner=execute)
+    if change == "delete":
+        assert result.status == "done" and result.branch == "idle/proto"
+        assert not git(repo, "ls-tree", "idle/proto", ".env")
+    else:
+        assert result.status == "failed" and ".env" in result.failures[0]
+        assert not git(repo, "branch", "--list", "idle/*")
+        assert Path(result.worktree).is_dir()
+
+
+@pytest.mark.parametrize("conflict", ["UU", "AA"])
+async def test_conflicts_never_auto_commit_or_import(tmp_path, conflict):
+    repo = make_repo(tmp_path / "repo")
+    name = "main.py" if conflict == "UU" else "both.py"
+
+    async def execute(argv, cwd, prompt, timeout):
+        for branch in ("other", "idle/proto"):
+            if branch == "other":
+                git(cwd, "switch", "-c", branch)
+            else:
+                git(cwd, "switch", branch)
+            (cwd / name).write_text(branch + "\n")
+            git(cwd, "add", name)
+            git(cwd, "commit", "-m", branch)
+        with pytest.raises(subprocess.CalledProcessError):
+            git(cwd, "merge", "other")
+        return json.dumps({"verdict": "in_progress"})
+
+    result = await run_branch_worker(task("proto", kind="prototype", repo_path=str(repo)),
+                                     {"model_spec": "codex_cpa/model"}, config_at(tmp_path), NIGHT,
+                                     providers=CODEX, runner=execute)
+    assert result.status == "failed" and "合并冲突" in result.failures[0]
+    assert git(result.worktree, "status", "--porcelain") == f"{conflict} {name}"
+    assert "<<<<<<<" in Path(result.worktree, name).read_text()
+    assert not git(repo, "branch", "--list", "idle/*")
+
+
+@pytest.mark.parametrize("empty", [True, False])
+async def test_clone_failure_only_cleans_empty_new_directory(tmp_path, monkeypatch, empty):
+    repo = make_repo(tmp_path / "repo")
+    config = config_at(tmp_path)
+    clone = Path(config.prototype_worktree_root) / "proto"
+    original = branch_worker.git
+
+    def fail_clone(path, *args, **kwargs):
+        if args[0] == "clone":
+            if not empty:
+                (clone / "progress").write_text("keep")
+            raise branch_worker.GitError("clone failed")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(branch_worker, "git", fail_clone)
+    result = await run_branch_worker(task("proto", kind="prototype", repo_path=str(repo)),
+                                     {"model_spec": "codex_cpa/model"}, config, NIGHT, providers=CODEX)
+    assert result.status == "failed" and "clone failed" in result.report
+    if empty:
+        assert not clone.exists()
+    else:
+        assert (clone / "progress").read_text() == "keep"
+
+
+async def test_invalid_branch_reply_includes_redacted_raw_text(tmp_path):
+    repo = make_repo(tmp_path / "repo")
+    marker = "fixture-" + "synthetic-value"
+    result = await run_branch_worker(task("proto", kind="prototype", repo_path=str(repo)),
+                                     {"model_spec": "codex_cpa/model"}, config_at(tmp_path), NIGHT,
+                                     providers=CODEX, runner=AsyncMock(return_value="模型只返回文本\ntoken=" + marker))
+    assert result.status == "failed" and "模型只返回文本" in result.report and marker not in result.report
+
+
+@pytest.mark.parametrize("verdict", ["ready_to_merge", "blocked"])
+async def test_quiet_decisions_and_blocked_episode(tmp_path, verdict):
+    repo = make_repo(tmp_path / "repo")
+    binary = tmp_path / "codex"
+    binary.write_text("""#!/bin/sh
+set -eu
+cat >/dev/null
+echo 'result = 1' > main.py
+cat "$(dirname "$0")/reply"
+""")
+    binary.chmod(0o700)
+    config = config_at(tmp_path, prototype_auto_branch=True, prototype_codex_binary=str(binary),
+                       propose_quiet_start_hour=23, propose_quiet_end_hour=9,
+                       tasks=[task("proto", kind="prototype", repo_path=str(repo))],
+                       pool_policies={"codex": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/work"}})
+    services = Services({"codex": 100})
+    reply = {"verdict": verdict, "tests_passed": True, "verification": "检查通过", "gaps": ["需要确定旧格式"]}
+    (tmp_path / "reply").write_text(json.dumps(reply))
+    await services.run(config)
+    services.notifier.deliver.assert_awaited_once()
+    assert services.notifier.deliver.await_args.kwargs["severity"] == "info"
+
+    def alerts():
+        return [call.kwargs for call in services.notifier.deliver.await_args_list if call.kwargs["severity"] == "alert"]
+
+    reply["gaps"] = ["请确认旧版格式"]
+    (tmp_path / "reply").write_text(json.dumps(reply))
+    await services.run(config, at=DAY)
+    if verdict == "ready_to_merge":
+        assert not alerts()
+        return
+    first, = alerts()
+    assert "需要确定旧格式" in first["plain_text"]
+    await services.run(config, at=DAY + timedelta(hours=2))
+    assert len(alerts()) == 2 and "停止自动重试" in alerts()[1]["plain_text"]
+    state = State(config.state_db_path)
+    with state.open() as db:
+        db.execute("UPDATE idle_task_retry SET failed_attempts=0")
+    await services.run(config, at=DAY + timedelta(hours=3))
+    assert len(alerts()) == 3 and alerts()[2]["dedup_key"] != first["dedup_key"]
+
+
+async def test_stopped_alert_retries_until_confirmed_and_resets_after_success(tmp_path):
+    config = config_at(tmp_path, tasks=[task("inspect", cooldown_hours=1)],
+                       propose_quiet_start_hour=23, propose_quiet_end_hour=9,
+                       prototype_codex_binary=readonly_cli(tmp_path, "巡检开始"),
+                       pool_policies={"codex": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/work"}})
+    services = Services({"codex": 100})
+    state = State(config.state_db_path)
+    for hours in (0, 1, 3):
+        await services.run(config, at=NIGHT + timedelta(hours=hours))
+    services.notifier.deliver.assert_not_awaited()
+    assert not state.idle_task_last_run("inspect")["alerted"]
+    services.notifier.deliver.return_value = DeliveryResult(True, True, alerted=False)
+    failed = await services.run(config, at=DAY)
+    assert not failed["executed"] and "idle_alert_unconfirmed" in failed["failures"]
+    assert not state.idle_task_last_run("inspect")["alerted"]
+    services.notifier.deliver.return_value = DeliveryResult(True, True, alerted=True)
+    for _ in range(2):
+        assert not (await services.run(config, at=DAY))["executed"]
+    first, retry = services.notifier.deliver.await_args_list
+    assert first == retry and state.idle_task_last_run("inspect")["alerted"] == "stopped"
+    with state.open() as db:
+        db.execute("UPDATE idle_task_retry SET failed_attempts=0")
+    config.prototype_codex_binary = readonly_cli(tmp_path)
+    assert (await services.run(config, at=DAY))["executed"][0]["status"] == "done"
+    config.prototype_codex_binary = readonly_cli(tmp_path, "巡检开始")
+    for hours in (1, 2, 4):
+        await services.run(config, at=DAY + timedelta(hours=hours))
+    again = services.notifier.deliver.await_args.kwargs
+    assert again["severity"] == "alert" and again["dedup_key"] != first.kwargs["dedup_key"]

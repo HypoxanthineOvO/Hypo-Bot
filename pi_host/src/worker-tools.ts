@@ -20,7 +20,7 @@ function headless(tool: ToolDefinition<any, any, any>): ToolDefinition {
 export type WorkerMode = "readonly" | "office_write";
 
 const DESTRUCTIVE_BASH_RE = /\b(?:mkfs(?:\.[a-z0-9]+)?|shutdown|reboot|poweroff|halt|dd\s+if=|wipefs|fdisk|parted)\b|rm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+\/(?:\s|$|\*)|drop\s+(?:database|table)\b/i;
-const SENSITIVE_FILE_RE = /(?:^|\/)(?:\.ssh\/id_[^/]+|\.env(?:\.[^/]+)?|\.credentials(?:\.[^/]+)?|(?:auth|credentials|secrets?)\.(?:json|ya?ml|toml)|shadow|passwd|[^/]*\.(?:key|pem|p12|kdbx))$/i;
+const SENSITIVE_FILE_RE = /(?:^|\/)(?:\.ssh\/id_[^/]+|\.env(?!\.(?:example|sample|template)$)(?:\.[^/]+)?|\.credentials(?:\.[^/]+)?|(?:auth|credentials|secrets?)\.(?:json|ya?ml|toml)|shadow|passwd|[^/]*\.(?:key|pem|p12|kdbx))$/i;
 const VAULT_COMMAND_RE = /(?:^|[^\w-])(?:passbridge|hypo-vault)(?:$|[^\w-])/;
 
 export interface OfficeCommand {
@@ -332,7 +332,7 @@ export function workerTools(
     tools,
     allowReadRoot,
     usage: [
-      input ? `输入材料目录为 ${input}；也可用 read/bash 查看本机相关路径或调用服务接口。` : "可用 bash 直接执行本机排查、修改与运维命令（如 curl、ssh、systemctl、git、python3、passbridge 及已安装 CLI/技能）。",
+      input ? `输入材料目录为 ${input}；也可用 read/bash 查看本机相关路径或调用服务接口。` : "可用 bash 直接执行本机排查、修改与运维命令（如 curl、ssh、systemctl、git、python3 及已安装 CLI/技能）。",
       "草稿输出默认写在当前任务目录内。",
       ownerContext ? "如需凭据，可直接用 `passbridge env <ENTRY> --var ENV=FIELD -- <CMD>` 注入使用，严禁将凭据明文写入工具输出、对话或报告。" : "非本人任务不可调用凭据工具。",
       description ? "快捷办公命令（直接调用无需 shell 转义）：\n" + description : "",

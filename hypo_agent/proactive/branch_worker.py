@@ -3,14 +3,12 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime
 import logging
-import os
 from pathlib import Path
 import re
-import shutil
 
 from hypo_agent.proactive.works_client.config import ID_PATTERN
 from hypo_agent.config.models import IdleSchedulerConfig, IdleTaskSpec, LlmProviderConfig
-from hypo_agent.shared.secrets import _secret_line_matches, redact_secrets
+from hypo_agent.shared.secrets import redact_secrets
 from .repo_support import (
     CodexRunnerError,
     GitError,
@@ -23,8 +21,6 @@ from .repo_support import (
 )
 
 log = logging.getLogger(__name__)
-_DIFF_FLAGS = ("-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames", "--text", "--submodule=short")
-_HUNK = re.compile(r"^@@ .* \+(\d+)(?:,\d+)? @@")
 
 
 @dataclass(frozen=True)
@@ -35,6 +31,8 @@ class BranchResult:
     commit: str = ""
     worktree: str | None = None
     failures: tuple[str, ...] = ()
+    verdict: str = ""
+    decision: str = ""
 
 
 class BranchWorkerCancelled(asyncio.CancelledError):
@@ -128,19 +126,17 @@ def _prepare(task: IdleTaskSpec, config: IdleSchedulerConfig, now: datetime, *, 
     if path.exists() or path.is_symlink():
         try:
             current = git(path, "branch", "--show-current").strip()
-            reuse = current == branch and (not preserve_existing or (
+            reuse = current == branch and (
                 not path.is_symlink()
                 and Path(git(path, "rev-parse", "--show-toplevel").strip()).resolve() == path
                 and Path(git(path, "remote", "get-url", "origin").strip()).resolve() == repo
-            ))
+            )
         except GitError:
             reuse = False
         if reuse:
             _sync_extra_remotes(repo, path)
             return Worktree(repo, path, branch, head, _resume_base(path, base), reused=True)
-        if preserve_existing:
-            raise WorkerError(f"已有审计目录与仓库或分支不符，保留现场 {path}")
-        shutil.rmtree(path)
+        raise WorkerError(f"已有目录与仓库或分支不符，保留现场 {path}")
 
     path.mkdir(mode=0o700)
     try:
@@ -165,9 +161,12 @@ def _prepare(task: IdleTaskSpec, config: IdleSchedulerConfig, now: datetime, *, 
             return Worktree(repo, path, branch, head, _resume_base(path, base), reused=True)
 
         git(path, "switch", "-c", branch, base)
-    except (GitError, OSError):
-        shutil.rmtree(path, ignore_errors=True)
-        raise
+    except (GitError, OSError) as exc:
+        try:
+            path.rmdir()  # Only removes the empty directory created above.
+        except OSError as cleanup:
+            raise WorkerError(f"独立目录初始化失败，保留现场 {path}。{exc}。{cleanup}") from exc
+        raise WorkerError(f"独立目录初始化失败。{exc}") from exc
     return Worktree(repo, path, branch, head, base, reused=False)
 
 
@@ -216,65 +215,18 @@ def _branch_tip(worktree: Worktree) -> str:
     return tip
 
 
-def _added_secret_lines(patch: str) -> set[tuple[int, str]]:
-    """Scan only additions in zero-context hunks, with their new-file line numbers."""
-    start = None
-    additions = []
-    hits = set()
-    for line in patch.split("\n"):
-        hunk = _HUNK.match(line)
-        if hunk or line.startswith("diff "):
-            if additions:
-                hits.update((start + offset, value) for offset, value in _secret_line_matches("\n".join(additions)))
-                additions.clear()
-            start = int(hunk[1]) if hunk else None
-        elif start is not None and line.startswith("+"):
-            additions.append(line[1:])
-    if additions:
-        hits.update((start + offset, value) for offset, value in _secret_line_matches("\n".join(additions)))
-    return hits
-
-
-def _sensitive_change(path: Path, relative: str, *diff_args: str, renamed_from: str | None = None,
-                      untracked: bool = False) -> set[tuple[str, int, str]]:
-    paths = (os.devnull, relative) if untracked else (renamed_from, relative) if renamed_from else (relative,)
-    patch = git(path, "diff", *_DIFF_FLAGS, *diff_args, "--", *paths, diff_may_differ=untracked)
-    return {(relative, line, value) for line, value in _added_secret_lines(patch)}
-
-
-def _git_blobs_have_secret(path: Path, *diff_args: str) -> set[tuple[str, int, str]]:
-    entries = iter(git(path, "diff", "--name-status", "-z", "--find-renames", *diff_args, "--").split("\0")[:-1])
-    hits = set()
-    for status in entries:
-        source = next(entries)
-        renamed = status.startswith("R")
-        target = next(entries) if renamed else source
-        hits.update(_sensitive_change(path, target, *diff_args, renamed_from=source if renamed else None))
-    return hits
-
-
-def _commit_secret_hits(path: Path, commits: list[str]) -> set[tuple[str, int, str]]:
-    hits = set()
-    for commit in commits:
-        # Check every parent, including the content introduced when resolving a merge.
-        row = git(path, "rev-list", "--parents", "-1", commit).split()
-        if len(row) < 2:
-            raise WorkerError("独立分支引入了没有共同历史的根提交")
-        for parent in row[1:]:
-            hits.update(_git_blobs_have_secret(path, f"{parent}..{commit}"))
-        message = git(path, "log", "-1", "--format=%B", commit)
-        hits.update(("提交说明", offset + 1, value) for offset, value in _secret_line_matches(message))
-    return hits
-
-
-def _import_branch(worktree: Worktree, tip: str, branch: str) -> None:
+def _import_branch(worktree: Worktree, tip: str, *baselines: str) -> None:
+    # A fetch includes intermediate commits even if the tip later removed a file.
+    paths = git(worktree.path, "log", "--format=", "--name-only", "-z", "--no-renames",
+                "--diff-merges=first-parent", "--diff-filter=d", tip, "--not", *baselines, "--")
+    for path in paths.split("\0"):
+        if path and not safe_repo_path(path):
+            raise WorkerError(f"提交包含敏感或越界路径 {path}，未导入分支，保留现场 {worktree.path}")
     git(worktree.repo, "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
-        "--refmap=", str(worktree.path), f"{tip}:refs/heads/{branch}")
+        "--refmap=", str(worktree.path), f"{tip}:{worktree.ref}")
 
 
-def _verdict_label(verdict: str, *, has_failures: bool, has_secret: bool) -> str:
-    if has_secret:
-        return "已隔离，检测到疑似密钥，切勿合并"
+def _verdict_label(verdict: str, *, has_failures: bool) -> str:
     if has_failures or verdict == "blocked":
         return "执行受阻，需人工介入"
     if verdict == "ready_to_merge":
@@ -289,70 +241,55 @@ def _verdict_label(verdict: str, *, has_failures: bool, has_secret: bool) -> str
 def _finish(task: IdleTaskSpec, worktree: Worktree, reply: dict, raw_output: str, failures: list[str]) -> BranchResult:
     tip, branch, diff_stat = "", "", ""
     remaining: str | None = str(worktree.path)
-    locations: set[tuple[str, int, str]] = set()
+    verdict = str(reply.get("verdict") or "").strip()
+    headline = str(reply.get("headline") or reply.get("test_summary") or reply.get("summary") or "").strip()
+    gaps = reply.get("gaps")
+    gap_items = [str(v).strip() for v in gaps if str(v).strip()] if isinstance(gaps, list) else []
+    if verdict == "blocked":
+        failures.append(next(iter(gap_items), headline or "任务受阻，需人工决定后续处理"))
+    elif verdict == "ready_to_merge":
+        if reply.get("tests_passed") is False or reply.get("failed_tests"):
+            failures.append("存在未通过的测试，不能标记为可直接合并")
+        elif reply.get("tests_passed") is not True or not str(reply.get("verification") or "").strip():
+            failures.append("缺少通过测试的结果，不能标记为可直接合并")
+    elif verdict not in {"", "in_progress", "no_change"}:
+        failures.append("无法识别分支交付状态")
+
     try:
+        if git(worktree.path, "branch", "--show-current").strip() != worktree.branch:
+            raise WorkerError(f"分支偏离预期（当前不在 {worktree.branch}），保留现场 {worktree.path}")
         tip = _branch_tip(worktree)
-        on_branch = git(worktree.path, "branch", "--show-current").strip() == worktree.branch
-        if not on_branch:
-            failures.append(f"分支偏离预期（当前不在 {worktree.branch}）")
-        rows = [row for row in _status(worktree.path).split("\0") if row]
-        changed = [row[3:] for row in rows]
-
-        commits = git(worktree.path, "rev-list", f"{worktree.base}..{tip}").splitlines()
-        locations.update(_commit_secret_hits(worktree.path, commits))
-        staged_hits = _git_blobs_have_secret(worktree.path, "--cached")
-        locations.update(staged_hits)
-        locations.update(_git_blobs_have_secret(worktree.path))
-        for row in rows:
-            if row.startswith("?? "):
-                locations.update(_sensitive_change(worktree.path, row[3:], "--no-index", untracked=True))
-
-        if locations:
-            failures.append("检测到新增内容含疑似密钥，已隔离分支")
-        if any(not safe_repo_path(path) for path in changed):
-            failures.append("工作树包含不允许提交的敏感或越界路径")
-
-        failed_tests = reply.get("failed_tests")
-        if reply.get("verdict") == "ready_to_merge":
-            if reply.get("tests_passed") is False or failed_tests:
-                failures.append("存在未通过的测试，不能标记为可直接合并")
-            elif reply.get("tests_passed") is not True or not str(reply.get("verification") or "").strip():
-                failures.append("缺少通过测试的结果，不能标记为可直接合并")
-
-        if changed and on_branch and not locations and not any("敏感或越界路径" in f for f in failures):
-            git(worktree.path, "add", "-A", "--", ".")
-            newly_staged = _git_blobs_have_secret(worktree.path, "--cached")
-            if newly_staged:
-                failures.append("检测到新增内容含疑似密钥，已隔离分支")
-            locations.update(newly_staged)
-            if not locations and git(worktree.path, "diff", "--cached", "--name-only", "-z"):
-                raw_msg = reply.get("commit_message")
-                commit_msg = (
-                    redact_secrets(raw_msg.strip())[:500] if isinstance(raw_msg, str) and raw_msg.strip()
-                    else redact_secrets(f"idle: {task.title}")
-                )
-                git(worktree.path, "commit", "--no-gpg-sign", "-m", commit_msg)
-                tip = _branch_tip(worktree)
+        try:
+            rows = [row for row in _status(worktree.path).split("\0") if row]
+            if any("U" in row[:2] or row[:2] in {"AA", "DD"} for row in rows):
+                raise WorkerError(f"存在未解决的合并冲突，未自动提交或导入，保留现场 {worktree.path}")
+            if any(not safe_repo_path(row[3:]) for row in rows if row[:2] not in {" D", "D "}):
+                failures.append("工作树包含敏感或越界路径，未自动提交剩余改动")
+            elif rows:
+                if unstaged := [row[3:] for row in rows if row[1] != " "]:
+                    git(worktree.path, "add", "-A", "--", *unstaged)
+                if git(worktree.path, "diff", "--cached", "--name-only", "-z"):
+                    raw_msg = reply.get("commit_message")
+                    message = raw_msg.strip() if isinstance(raw_msg, str) else ""
+                    git(worktree.path, "commit", "--no-gpg-sign", "-m", redact_secrets(message or f"idle: {task.title}")[:500])
+                    tip = _branch_tip(worktree)
+        except GitError as exc:
+            failures.append(f"自动提交失败，保留现场 {worktree.path}。{exc}")
 
         if tip != worktree.base:
-            if not locations and on_branch and not failures:
-                _import_branch(worktree, tip, worktree.branch)
-                branch = worktree.branch
-                diff_stat = git(
-                    worktree.path, "diff", "--stat", "--stat-count=15", "--no-ext-diff", "--no-textconv",
-                    worktree.base, tip,
-                ).strip()
-        elif not failures and reply.get("verdict") != "no_change":
+            _import_branch(worktree, tip, worktree.base)
+            branch = worktree.branch
+            diff_stat = git(
+                worktree.path, "diff", "--stat", "--stat-count=15", "--no-ext-diff", "--no-textconv",
+                worktree.base, tip,
+            ).strip()
+        elif not failures and verdict != "no_change":
             failures.append("执行结束但未产生任何代码改动或提交")
     except (GitError, WorkerError, OSError, ValueError) as exc:
         failures.append(str(exc))
 
-    verdict = str(reply.get("verdict") or "").strip()
-    has_secret = bool(locations)
-    label = _verdict_label(verdict, has_failures=bool(failures), has_secret=has_secret)
-
+    label = _verdict_label(verdict, has_failures=bool(failures))
     sections = [f"# {task.title}"]
-    headline = str(reply.get("headline") or reply.get("test_summary") or reply.get("summary") or "").strip()
     if headline:
         sections.append(f"**定性**：{label}。{headline}")
     else:
@@ -362,10 +299,6 @@ def _finish(task: IdleTaskSpec, worktree: Worktree, reply: dict, raw_output: str
         sections.append(f"**独立分支**：`{branch}`（仓库 `{worktree.repo.name}`）")
     elif failures:
         sections.append(f"当前进度留在 `{worktree.path}` 的 `{worktree.branch}` 分支。")
-    if locations:
-        sections.append("**疑似密钥位置（已隔离）**\n" + "\n".join(
-            f"- `{path}:{line}`" for path, line in sorted({(path, line) for path, line, _ in locations})
-        ))
 
     changes = reply.get("changes")
     if isinstance(changes, list) and (items := [str(v).strip() for v in changes if str(v).strip()]):
@@ -381,8 +314,7 @@ def _finish(task: IdleTaskSpec, worktree: Worktree, reply: dict, raw_output: str
     if failed_list:
         sections.append("**未通过项**\n" + "\n".join(f"- {item}" for item in failed_list))
 
-    gaps = reply.get("gaps")
-    if isinstance(gaps, list) and (gap_items := [str(v).strip() for v in gaps if str(v).strip()]):
+    if gap_items:
         sections.append("**待拍板或剩余缺口**\n" + "\n".join(f"- {item}" for item in gap_items))
 
     merge_rec = str(reply.get("merge_recommendation") or "").strip()
@@ -391,23 +323,20 @@ def _finish(task: IdleTaskSpec, worktree: Worktree, reply: dict, raw_output: str
 
     if failures:
         sections.append("**执行异常**\n" + "\n".join(f"- {f}" for f in dict.fromkeys(failures)))
-    elif not reply and raw_output.strip():
+    if not reply and raw_output.strip():
         sections.append("**原始汇报**\n" + redact_secrets(raw_output.strip())[:2000])
 
     report = redact_secrets("\n\n".join(sections))
-    for value in sorted({value for _, _, value in locations}, key=len, reverse=True):
-        report = report.replace(value, "[已隐藏密钥]")
-
-    is_done = not failures and verdict in {"ready_to_merge", "in_progress", "no_change"}
-    if not failures and verdict == "" and branch:
-        is_done = True
+    decision = failures[0] if verdict == "blocked" else headline or merge_rec or verification
     return BranchResult(
-        "done" if is_done else "failed",
+        "failed" if failures else "done",
         report,
         branch,
         tip if branch else "",
         remaining,
-        tuple(dict.fromkeys(failures)),
+        tuple(dict.fromkeys(map(redact_secrets, failures))),
+        verdict,
+        redact_secrets(decision),
     )
 
 

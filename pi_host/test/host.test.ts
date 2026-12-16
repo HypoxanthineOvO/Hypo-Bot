@@ -618,6 +618,8 @@ test("worker loads skills dynamically and opens host bash while guarding destruc
   const workspace = join(root, "drafts");
   await mkdir(workspace);
   const readonly = workerTools("readonly", workspace, undefined, skills, {}, false);
+  assert.match(readonly.usage, /非本人任务不可调用凭据工具/);
+  assert.doesNotMatch(readonly.usage, /passbridge|hypo-vault/i);
   assert.deepEqual(readonly.tools.map(tool => tool.name), ["read", "bash"]);
   const writeable = workerTools("office_write", workspace, undefined, skills, {}, true);
   assert.deepEqual(writeable.tools.map(tool => tool.name), ["read", "bash", "edit", "write"]);
@@ -768,6 +770,22 @@ test("worker read uses PNG, JPEG, GIF and WebP magic bytes for native image cont
   ]);
   await session.prompt("Read the fixtures");
   assert.equal(session.getLastAssistantText(), "Images received");
+});
+
+test("worker writes environment templates but blocks real environment files", async t => {
+  const dir = await temp(t);
+  const worker = workerTools("office_write", dir, undefined, [], {}, true);
+  assert.match(worker.usage, /passbridge env/);
+  const write = worker.tools.find(tool => tool.name === "write")!;
+  const save = (path: string) => write.execute("call", { path, content: "fixture" }, undefined, undefined,
+    { sessionManager: SessionManager.inMemory(dir) } as never);
+  for (const path of [".env.example", ".env.sample", ".env.template"]) {
+    await save(path);
+    assert.equal(await readFile(join(dir, path), "utf8"), "fixture");
+  }
+  for (const path of [".env", ".env.local", ".env.example.local", ".ssh/.env.sample"]) {
+    await assert.rejects(save(path), /Cannot write sensitive credentials/);
+  }
 });
 
 test("worker bash only schedules an explicit command timeout", async t => {

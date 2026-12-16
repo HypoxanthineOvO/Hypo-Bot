@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from hypo_agent.config.models import IdleActiveAuditConfig, IdleSchedulerConfig, IdleTaskSpec, LlmProviderConfig
 from hypo_agent.gate.secrets import redact_secrets
-from .branch_worker import Worktree, WorkerError, _commit_secret_hits, _import_branch, _prepare, _status
+from .branch_worker import Worktree, WorkerError, _import_branch, _prepare, _status
 from .llm import LlmError, invoke_model
 from .repo_support import (
     HYPO_EXP_REPORT_RULES, CodexRunnerError, GitError, append_board_notes, board_has_similar_title,
@@ -258,18 +258,10 @@ def _publish_audit_branch(worktree: Worktree, published: str) -> None:
     baselines = [worktree.original_head, *([published] if published else [])]
     for base in baselines:
         git(path, "merge-base", "--is-ancestor", base, tip)
-    commits = git(path, "rev-list", tip, "--not", *baselines).splitlines()
-    if not commits:
+    if not git(path, "rev-list", "--max-count=1", tip, "--not", *baselines).strip():
         raise WorkerError("报告称分支已就绪，但 Git 中没有新的修复提交")
-    if hits := _commit_secret_hits(path, commits):
-        locations = ", ".join(f"{file}:{line}" for file, line in sorted({(file, line) for file, line, _ in hits}))
-        raise WorkerError(f"修复提交含疑似密钥，已留在独立目录。{locations}")
-    for commit in commits:
-        files = git(path, "diff", "--name-only", "-z", f"{commit}^..{commit}").split("\0")
-        if any(file and not safe_repo_path(file) for file in files):
-            raise WorkerError("修复提交包含敏感路径，已留在独立目录")
     # A concurrent source update must never be overwritten by the audit.
-    _import_branch(worktree, tip, worktree.branch)
+    _import_branch(worktree, tip, *baselines)
 
 
 async def run_active_audit(
@@ -330,7 +322,6 @@ async def run_active_audit(
         except (GitError, WorkerError, CodexRunnerError, LlmError, OSError, UnicodeError) as exc:
             failure = str(exc)
             if isinstance(exc, (GitError, WorkerError)) and not branch:
-                # Unpublished agent output may contain credentials from a rejected commit.
                 findings = []
         if findings and config.write_board_md and (repo / "BOARD.md").is_file():
             try:

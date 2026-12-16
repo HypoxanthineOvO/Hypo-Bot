@@ -24,7 +24,7 @@ from .classmate_audit import run_classmate_audit
 from .idle_tasks_doc import DEFAULT_PREAMBLE, ParsedIdleTasks, load_idle_tasks_file
 from .llm import LlmError, extract_json_object, invoke_model
 from .repo_support import HYPO_EXP_REPORT_RULES, CodexRunnerError, run_idle_codex
-from .state import State, core_db, parse_time, stable_key, table_exists, utc_now
+from .state import IDLE_FAILURE_LIMIT, State, core_db, parse_time, stable_key, table_exists, utc_now
 from hypo_agent.shared.text_budget import fit_text
 
 
@@ -776,14 +776,14 @@ async def _run_dynamic_propose(config: IdleSchedulerConfig, providers: dict[str,
                          "trigger_reason": pool["trigger_reason"], "summary": summary})
 
 
-async def _notify_report(notifier, *, topic, text, key):
-    if hasattr(notifier, "notify"):
+async def _notify_report(notifier, *, topic, text, key, severity="info"):
+    if severity == "info" and hasattr(notifier, "notify"):
         return await notifier.notify(topic=topic, text=text)
     html_text, plain_text = markdown_to_telegram_html(text)
-    result = await notifier.deliver(severity="info", topic=topic, dedup_key="idle-scheduler:" + key,
+    result = await notifier.deliver(severity=severity, topic=topic, dedup_key="idle-scheduler:" + key,
                                     html_text=html_text, plain_text=plain_text,
                                     source="idle-scheduler", source_label="闲时任务")
-    return result.complete("info")
+    return result.complete(severity)
 
 
 def resolve_idle_tasks_document(
@@ -813,6 +813,24 @@ def resolve_idle_tasks(
 
 def _is_classmate_audit(task: IdleTaskSpec) -> bool:
     return task.execution_mode == "classmate_audit" or task.id == "classmate_project_bug_audit"
+
+
+def _validate_readonly_report(text: str) -> None:
+    prose = re.sub(r"(?<!`)(`{1,2})(?!`)[^\n`]+?\1(?!`)", "", text)
+    if re.search(r"<(?:[｜|]DSML[｜|]|/?(?:tool_call|tool_use|function_calls)\b)", prose, re.I):
+        raise LlmError("报告含未执行的工具调用，未完成巡检")
+    short = text.strip().lstrip("#* >")
+    opening = re.match(
+        r"收到|巡检(?:已)?开始|我先|[\[【]?执行只读|(?:我)?正在(?:检查|巡检|核对|排查|读取)|"
+        r"(?:现在|即将|已经|已)?开始(?:检查|巡检)|(?:检查|巡检)中", short,
+    )
+    evidence = re.search(
+        r"\d|[\w.-]+/[\w.-]+|/[\w.-]+|[\w-]+\.[a-zA-Z]{1,10}\b|"
+        r"结论[：:]|结果显示|已完成|已核实|已确认|未发现|没有发现|发现了|无异常|正常|测试通过|失败|报错|无法|不存在|缺少|已修复",
+        short,
+    )
+    if not short or (len(short) < 200 and opening and not evidence):
+        raise LlmError("报告只有进度提示，没有巡检结论")
 
 
 async def _run_codex_cli_task(
@@ -851,6 +869,7 @@ async def _run_codex_cli_task(
     report = report_path.read_text(encoding="utf-8", errors="replace").strip()
     if not report:
         raise _CodexReportError("idle_empty_report", diagnostic or "Codex 报告内容为空")
+    _validate_readonly_report(report)
     report_text = f"# {redact_secrets(task.title)}\n\n完整报告：`{report_path}`\n\n{redact_secrets(report)}"
     return report_text, str(report_path), diagnostic
 
@@ -877,6 +896,8 @@ def _execution_mode(task: IdleTaskSpec, chosen: dict, config: IdleSchedulerConfi
             or (task.kind == "prototype" and task.execution_mode != "readonly")
             or task.execution_mode == "branch_worker"):
         return "propose"
+    if _is_text_model(chosen["model_spec"], providers):
+        return "codex_cli" if supports_branch_worker_model(chosen["model_spec"], providers) else "unavailable"
     return "readonly"
 
 
@@ -887,8 +908,10 @@ def _matched_tasks(tasks: list[IdleTaskSpec], config: IdleSchedulerConfig, pool_
         if config.pool_policies:
             pools = ({key: pool for key, pool in pool_states.items() if _is_text_model(pool["model_spec"], providers)}
                      if classmate else pool_states)
-            candidates = match_task_pools(task, pools,
-                                          executable=lambda pool: _execution_mode(task, pool, config, providers) != "propose")
+            candidates = match_task_pools(
+                task, pools, executable=lambda pool: _execution_mode(task, pool, config, providers)
+                not in {"propose", "unavailable"},
+            )
         else:
             targets = task.required_pools or (task.preferred_providers if classmate else ())
 
@@ -986,18 +1009,46 @@ async def run_idle_scheduler(
     quiet = _in_quiet_hours(now, config.propose_quiet_start_hour, config.propose_quiet_end_hour)
     state = State(config.state_db_path)
     async with state.locked("idle-scheduler", dry_run=dry_run):
-        policy_mode = bool(config.pool_policies)
-        should_yield, reason = owner_should_yield(owner_state or state, config, now)
-        enabled_policies = [p for p in config.pool_policies.values() if p.enabled]
-        if should_yield and (not policy_mode or not enabled_policies or all(_pool_yields_on_coding(p) for p in enabled_policies)):
-            return {**result, "status": "yielded", "reason": reason}
-        result["status"] = "ok"
-        try:
-            subscriptions = await _works_payload(config, "/api/subscriptions", http_transport)
-            if not isinstance(subscriptions.get("providers"), list):
-                raise ValueError("invalid_subscriptions")
-        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
-            return {**result, "status": "failed", "failures": ["works_subscriptions_unavailable"]}
+        failures = []
+        task_hashes = {task.id: stable_key(task.model_dump(mode="json")) for task in tasks}
+
+        async def alert(task, kind, identity, reason, action):
+            if notifier is None or quiet_hours_now():
+                return False
+            detail = fit_text(" ".join(redact_secrets(reason).split()), 150)
+            text = f"「{fit_text(redact_secrets(task.title), 60)}」{detail}\n{action}"
+            key = stable_key([task.id, task_hashes[task.id], kind, identity])
+            if await _notify_report(notifier, topic=config.report_topic, text=redact_secrets(text),
+                                    key=key, severity="alert"):
+                return True
+            failures.append("idle_alert_unconfirmed")
+            return False
+
+        async def retry_alert(task, last):
+            attempts = last["failed_attempts"]
+            if attempts >= IDLE_FAILURE_LIMIT:
+                kind = "stopped"
+                action = f"连续失败 {attempts} 次，已停止自动重试。请决定是否修改任务或清零重试次数后再跑。"
+            elif last["alert_reason"]:
+                kind = "blocked"
+                action = "请决定如何处理这个阻碍，或暂停任务。"
+            else:
+                return
+            if last["alerted"] != kind and await alert(
+                task, kind, last["episode"], last["alert_reason"] or last["summary"], action
+            ):
+                state.confirm_idle_alert(task.id, last["episode"], kind)
+
+        async def record(task, status, provider, summary, *, reason="", worker=None):
+            blocked = worker is not None and worker.verdict == "blocked"
+            state.record_idle_task_run(task.id, current_now(), status, provider, summary,
+                                       task_hash=task_hashes[task.id], blocked=blocked,
+                                       reason=worker.decision if blocked else reason)
+            if status == "failed":
+                await retry_alert(task, state.idle_task_last_run(task.id))
+            elif worker and worker.verdict == "ready_to_merge" and status == "done" and worker.branch:
+                await alert(task, "ready_to_merge", worker.commit, worker.decision,
+                            f"本地分支 {worker.branch} 已通过验证，是否合并？")
 
         eligible = []
         for task in tasks:
@@ -1007,9 +1058,32 @@ async def run_idle_scheduler(
                     now - _stored_time(last["last_run_at"], now) < timedelta(hours=task.cooldown_hours)
                 ):
                     continue
-                if last["status"] == "failed" and now < _stored_time(last["next_retry_at"], now):
-                    continue
+                if last["status"] == "failed" and last["failed_attempts"]:
+                    version = task_hashes[task.id]
+                    if last["task_hash"] in (None, version):
+                        if not dry_run:
+                            if not last["task_hash"] or not last["episode"]:
+                                state.bind_idle_retry(task.id, version)
+                                last = state.idle_task_last_run(task.id)
+                            await retry_alert(task, last)
+                        if last["failed_attempts"] >= IDLE_FAILURE_LIMIT or now < _stored_time(last["next_retry_at"], now):
+                            continue
             eligible.append(task)
+
+        policy_mode = bool(config.pool_policies)
+        should_yield, reason = owner_should_yield(owner_state or state, config, now)
+        enabled_policies = [p for p in config.pool_policies.values() if p.enabled]
+        if should_yield and (not policy_mode or not enabled_policies or all(_pool_yields_on_coding(p) for p in enabled_policies)):
+            if failures:
+                return {**result, "status": "failed", "failures": failures}
+            return {**result, "status": "yielded", "reason": reason}
+        result["status"] = "ok"
+        try:
+            subscriptions = await _works_payload(config, "/api/subscriptions", http_transport)
+            if not isinstance(subscriptions.get("providers"), list):
+                raise ValueError("invalid_subscriptions")
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+            return {**result, "status": "failed", "failures": [*failures, "works_subscriptions_unavailable"]}
 
         effective_core_path = config.core_db_path or core_path
         reset_signals = {}
@@ -1028,7 +1102,6 @@ async def run_idle_scheduler(
         handled_pools = set()
         executed_pools = set()
         failed_pools = set()
-        failures = []
         matched = 0
         planned = list(_matched_tasks(eligible, config, pool_states, subscriptions, now, providers))
         for task, candidates in planned:
@@ -1046,11 +1119,8 @@ async def run_idle_scheduler(
                 key = stable_key([task.id, now.isoformat()])
                 used_pool = True
                 status = "done"
+                worker = None
                 try:
-                    if mode == "readonly" and http_transport is None and supports_branch_worker_model(
-                        chosen["model_spec"], providers,
-                    ):
-                        mode = "codex_cli"
                     if dry_run and mode != "readonly":
                         result["executed"].append({**entry, "execution_mode": mode, "status": "planned"})
                         matched += 1
@@ -1060,6 +1130,8 @@ async def run_idle_scheduler(
                         worker = await run_branch_worker(task, chosen, config, now, providers=providers)
                         status, report, report_text = worker.status, worker.report, worker.report
                         failures.extend(worker.failures)
+                        if worker.failures:
+                            entry["reason"] = worker.failures[0]
                         entry.update(branch=worker.branch, commit=worker.commit,
                                      worktree=redact_secrets(worker.worktree) if worker.worktree else None)
                         used_pool = bool(worker.branch or worker.worktree)
@@ -1101,12 +1173,13 @@ async def run_idle_scheduler(
                                    if task.kind == "research" and provider and provider.kind == "zcode_cli" else {})
                         reply = await invoke_model(chosen["model_spec"], providers, system, task.prompt,
                                                    json_mode=False, http_transport=http_transport, **options)
+                        _validate_readonly_report(reply.text)
                         report = redact_secrets(reply.text)
                         report_text = f"# {redact_secrets(task.title)}\n\n{report}"
                 except BranchWorkerCancelled as exc:
                     report = exc.result.report
                     try:
-                        state.record_idle_task_run(task.id, now, "failed", entry["provider"], _task_summary(report))
+                        await record(task, "failed", entry["provider"], _task_summary(report), reason="任务被中途取消")
                         if notifier is not None and await _notify_report(
                             notifier, topic=config.report_topic, text=report, key=key,
                         ) is False:
@@ -1129,7 +1202,7 @@ async def run_idle_scheduler(
                 if not dry_run:
                     previous = state.idle_task_last_run(task.id) if status == "skipped" else None
                     repeated_skip = (previous and previous["status"] == "skipped" and previous["summary"] == summary)
-                    state.record_idle_task_run(task.id, now, status, entry["provider"], summary)
+                    await record(task, status, entry["provider"], summary, reason=entry.get("reason"), worker=worker)
                     if report_text and not repeated_skip and notifier is not None and await _notify_report(
                         notifier, topic=config.report_topic, text=report_text, key=key,
                     ) is False:
@@ -1143,7 +1216,7 @@ async def run_idle_scheduler(
                     failures.extend(dict.fromkeys(attempt_errors))
                     result["executed"].append(attempted)
                     if not dry_run:
-                        state.record_idle_task_run(task.id, now, "failed", attempted["provider"], attempted["reason"])
+                        await record(task, "failed", attempted["provider"], attempted["reason"])
 
         if config.active_audit.enabled and (pool := _audit_pool(config, pool_states, executed_pools, providers)):
             audit_model = config.active_audit.model or pool["model_spec"]
@@ -1209,9 +1282,11 @@ async def run_idle_scheduler(
             await _run_dynamic_propose(config, providers, pool_states, handled_pools, state=state, now=now,
                                        dry_run=dry_run, sender=sender, http_transport=http_transport,
                                        proposed=result["dynamic_proposed"], failures=failures, quiet_hours_now=quiet_hours_now)
-        if failures:
-            succeeded = (any(row.get("status") not in {"failed", "skipped"}
-                             for field in ("executed", "audits") for row in result.get(field, ()))
+        children = [*result["executed"], *result.get("audits", [])]
+        if not failures and any(row["status"] == "failed" for row in children):
+            failures.append("idle_task_failed")
+        if failures or any(row["status"] == "partial" for row in children):
+            succeeded = (any(row["status"] not in {"failed", "skipped"} for row in children)
                          or any(result.get(field) for field in ("proposed", "dynamic_proposed", "checkins", "auto_reserved")))
             result.update(status="partial" if succeeded else "failed", failures=failures)
         return result
