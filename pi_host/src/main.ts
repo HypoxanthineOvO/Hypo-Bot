@@ -7,6 +7,7 @@ import { privateDirectory, readPrivate, writePrivate } from "./files.ts";
 import { parseAcpProviders } from "./acp-providers.ts";
 import { createHost } from "./http.ts";
 import { createProviderRuntime } from "./provider.ts";
+import { configurePiProxy } from "./proxy.ts";
 import { officeCommands } from "./worker-tools.ts";
 
 async function removeStaleSocket(path: string): Promise<void> {
@@ -28,6 +29,7 @@ function positiveMs(value: string | undefined): number | undefined {
 
 async function main(): Promise<void> {
   const env = process.env;
+  configurePiProxy(env);
   const dataDir = resolve(env.HYPO_PI_SESSIONS_DIR ?? "data/pi-sessions");
   const agentDir = join(dataDir, "agent");
   privateDirectory(dataDir);
