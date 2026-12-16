@@ -1,0 +1,4 @@
+default: {choice: chat, confidence: 0.5}
+rules:
+  - {keywords: [周三, 约课], choice: booking, confidence: 0.98}
+  - {keywords: [付款, 多少钱], choice: question, confidence: 0.97}

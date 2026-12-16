@@ -1,0 +1,3 @@
+default: {choice: question, confidence: 0.95}
+rules:
+  - {keywords: [GPU], choice: question, confidence: 0.98}

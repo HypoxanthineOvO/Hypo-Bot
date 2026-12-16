@@ -1,0 +1,43 @@
+# Hypo-Bot 配置模板。初始化时保存为 hypo-bot.yaml。
+# 本机体验无需环境变量。fake 用于模拟，切换 Pi 前核对模型、判定器和数据发送范围。
+runtime:
+  backend: fake
+  timezone: Asia/Shanghai
+  port: "${HYPO_CORE_PORT:-18420}"
+  console_token: "${HYPO_CONSOLE_TOKEN:-}"
+  seed_dir: seed
+  prompts_dir: prompts
+  fixtures_dir: fixtures
+
+# 可只保留模拟器。新增真实渠道时追加列表项，id 要与适配器的 channel_id 对应。
+channels:
+  channels:
+    - id: sim_wechat
+      kind: simulated
+      title: 模拟聊天
+      endpoint: "http://127.0.0.1:${HYPO_SIM_PORT:-18421}/sim_wechat"
+      token: "${HYPO_SIM_TOKEN:-demo-sim-only}"
+      seen_from: assistant
+      self_account: assistant-demo
+      assistant_aliases: [助手]
+
+routing:
+  followup:
+    default_tier: normal
+    tiers:
+      teacher: {timeout_s: 600, priority: true}
+      lenient_teacher: {timeout_s: 1800, priority: true}
+      normal: {timeout_s: 900, priority: false}
+
+# 演习模式模拟受控外发，仍可能读取本机数据或访问模型。
+gate:
+  dry_run: true
+  ask_before_send: true
+
+# 工作流见 docs/WORKFLOWS.md。邮件能力按需从 docs/mail.capabilities.example.yaml 选取。
+# 此处只托管 sim、wechat、qq、qqbot。Telegram、邮件服务和巡检单独启动。
+adapters:
+  sim:
+    enabled: true
+    port: "${HYPO_SIM_PORT:-18421}"
+    presets_file: fixtures/presets.yaml

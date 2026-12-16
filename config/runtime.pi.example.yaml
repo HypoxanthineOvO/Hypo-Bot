@@ -1,0 +1,40 @@
+# 合入个人配置包的 runtime。按提供商实际支持的模型调整 models，并在 pi_cpa_models 登记不带提供商前缀的 ID。
+# pi_cpa_models: [gpt-6.2-sol, gpt-6.1-terra, gpt-6.3-astra]
+# 例如要使用 Astra，可把 models.director 改为 openai-compatible/gpt-6.3-astra。
+# Overlay these fields on runtime.yaml in the configuration directory for this Core.
+# Install dependencies with npm ci --prefix pi_host (Node 24+).
+backend: pi
+host: 127.0.0.1
+models:
+  director: openai-compatible/gpt-6.2-sol
+  manager: openai-compatible/gpt-6.1-terra
+  chat: openai-compatible/gpt-6.1-terra
+pi_auto_start: true
+# 可选。用 PI_CODING_AGENT_DIR="$HOME/.config/hypo-agent/pi" pi_host/node_modules/.bin/pi
+# 启动后输入 /login google-ai-ultra，再取消下一行注释。
+# auth_path: ~/.config/hypo-agent/pi/auth.json
+# 也可设置 HYPO_PI_AUTH_PATH。两者都未设置时仅使用内存凭据。
+# 将上方需要使用独立额度的角色改为 google-ai-ultra/gemini-4-hydrogen。
+# Ultra 主模型仅使用 google-ai-ultra/ 下的备用模型。保留原 ACP 配置即可切回。
+# Set pi_max_steps_per_delivery to a positive integer only when a step limit is needed.
+pi_skills_dir: ~/.agents/skills
+# Set the URL and credential source to your Responses-compatible provider.
+pi_cpa_base_url: https://provider.example.test/v1
+# Provide HYPO_PI_CPA_API_KEY in the environment or set a private credential file.
+# pi_cpa_key_file: ~/.config/hypo-agent/provider.key
+delivery_timeout_s: 120
+# Default listener is host.sock under <data_dir>/pi-sessions (private mode 0700).
+# pi_sessions_dir: /absolute/path/to/private/pi-sessions
+# pi_socket: /absolute/path/to/private/pi-sessions/host.sock
+# Alternatively, specify pi_endpoint without pi_socket.
+# pi_endpoint: http://127.0.0.1:18530
+# Set the file below to enable specific cloud office operations.
+# Each JSON entry maps an operation name to {effect, argv, description, env?}.
+# argv[0] is an absolute path to a trusted adapter. The host appends one JSON
+# argument. Use separate adapters for read and office_write. An optional public:
+# true exposes an operation with effect=read to external readonly tasks.
+# For a Tencent Docs MCP adapter, pin both the server and the office tool in argv.
+# Example argv: ["/opt/bin/mcporter", "--config", "/path/to/mcp.json",
+#               "call", "sheet-mcp", "<allowed-tool>", "--args"]
+# Local worker bash uses host permissions. Drafts are kept in worker-drafts under pi_sessions_dir.
+# pi_office_commands_file: /absolute/path/to/private/office-commands.json

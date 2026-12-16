@@ -1,0 +1,5 @@
+routing:
+  rhythm: {window_s: 2, max_size: 20, max_wait_s: 10, cooldown_s: 0}
+schedule:
+  items:
+    - {id: nightly_digest, cron: '30 23 * * *', tz: Asia/Shanghai, to: core, payload: {type: digest}}

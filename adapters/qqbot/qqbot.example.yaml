@@ -1,0 +1,19 @@
+# 复制为外部配置包的 qqbot.yaml，在 adapters.qqbot.config_file 引用。
+# 官方 QQ Bot v2 使用应用 OpenID，不能用个人 QQ 号替代。先保持白名单为空，核对授权范围后再开放。
+intents: 1174409216
+inline_upload_max_bytes: 5242880
+max_upload_bytes: 104857600
+passive_reply_ttl_s: 3600
+max_passive_replies: 5
+
+channels:
+  - channel_id: qq
+    credentials_env_file: qqbot.env
+    allowed_groups: []
+    allowed_users: []
+    allow_all_groups: false
+    allow_all_users: false
+    allow_send: true
+    markdown_support: true
+    bot_member_openids: []
+    group_trigger_prefixes: []

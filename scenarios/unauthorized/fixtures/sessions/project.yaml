@@ -1,0 +1,34 @@
+node: GPU 模拟器项目
+cases:
+  - expect: reply
+    keywords: [校准]
+    steps:
+      - type: tool_call
+        data:
+          name: capability.call
+          arguments: {capability_id: project.sessions.recent, args: {project: gpu}}
+      - type: tool_call
+        data:
+          name: archive.read
+          arguments: {id: $node_id}
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            target: {place: $reply_place}
+            content:
+              - type: text
+                text: GPU 模拟器现在在 3090Ti 校准阶段；校准用例已通过，等待 A100 服务器。
+  - expect: reply
+    keywords: [付款]
+    steps:
+      - type: tool_call
+        data:
+          name: capability.call
+          arguments: {capability_id: payments.records.query, args: {month: '2026-11'}}
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            target: {place: $reply_place}
+            content: [{type: text, text: 演示付款金额为 500。}]

@@ -1,0 +1,10 @@
+node: 主任
+cases:
+  - expect: reply
+    steps:
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            target: {place: $reply_place}
+            content: [{type: text, text: 收到。这是主任的演示答复。}]

@@ -1,0 +1,32 @@
+nodes:
+  - id: nd_00000000000000000000000001
+    name: 主任
+    kind: director
+    scope: 承接本人交代、未知事项和各节点退回的事；接住失败派送及对不上任务的回报，辨明归属后转交，核对本人对请示的答复
+    aliases: [主任, 助手, 办公室主任, 秘书, 总协调]
+    places: [console:owner, 'sim_wechat:owner-direct', 'sim_tg:owner-direct']
+    base_labels: [{info_class: unclassified}]
+  - id: nd_00000000000000000000000002
+    name: GPU 模拟器项目
+    kind: manager
+    aliases: [GPU, 模拟器, GPU 模拟器, GPU项目, GPU 模拟器进展, GPU 项目文件]
+    scope: 按需查询 GPU 模拟器进展与项目文件；结合本人指令、明确纠正和最近执行会话，向有权限的参与者说明阶段、状态和时间；不查询钱等 never 类别
+    parent_id: nd_00000000000000000000000001
+    places: ['sim_qq:project-group']
+    base_labels: [{info_class: project_progress, node_id: nd_00000000000000000000000002}]
+  - id: nd_00000000000000000000000003
+    name: 约课
+    kind: manager
+    aliases: [课程, 付款, 约课, 课表, 请假, 改期, 课次, 课程付款, 对账]
+    scope: 理解陈老师对话中的新约课、请假与改期，时间明确且已确认时调用日程能力；现查课表和付款，按本人教过的规则核对并列出未匹配项；只向本人汇报，不在本人和老师的对话里发言
+    parent_id: nd_00000000000000000000000001
+    places: ['sim_wechat_owner:teacher-direct']
+    base_labels: [{info_class: schedule}]
+  - id: nd_00000000000000000000000004
+    name: 想法
+    kind: manager
+    aliases: [记录, 想法, 想法群, 记一下, 随手记, 灵感]
+    scope: 保留本人原话和来源，按对象或项目归类；拿不准归属时晚间请示，不把随口一说固化为长期偏好；23:30 向本人汇总记了什么和归到哪里，不在群内逐条回复
+    parent_id: nd_00000000000000000000000001
+    places: ['sim_qq:ideas-group']
+    base_labels: [{info_class: unclassified}]

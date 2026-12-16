@@ -1,0 +1,28 @@
+id: owner_direct
+title: 本人私聊问答
+description: 从模拟渠道发一条本人私聊，核对主任分流、送达和答复口吻。
+tags: [chat, commentary, followup]
+fake_session_cases:
+  - expect: reply
+    steps:
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            target: {place: $reply_place}
+            content: [{type: text, text: 好，明天记得带会议记录。}]
+steps:
+  - id: ask
+    kind: message
+    channel: $assistant_channel
+    place: $demo_direct
+    sender: $owner
+    text: 明天开会要带会议记录，帮我确认一下。
+hard_asserts:
+  - {id: director, type: route_action, step: ask, params: {expected: director}}
+  - {id: reply, type: outbox_count, step: ask, params: {min: 1}}
+review_rubric:
+  - id: conversational
+    dimension: tone
+    question: 回话像同事间确认一件小事吗？
+    red_flags: [重复来话, 多余的客套]

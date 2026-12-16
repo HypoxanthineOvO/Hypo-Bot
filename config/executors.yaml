@@ -1,0 +1,2 @@
+# 默认不登记执行机器。按需在个人配置包的 executors.machines 添加可信主机，ACP 启动参数见 runtime.yaml。
+machines: []

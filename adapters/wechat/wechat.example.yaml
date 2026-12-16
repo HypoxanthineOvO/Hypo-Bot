@@ -1,0 +1,36 @@
+# 复制为外部配置包的 wechat.yaml，在 adapters.wechat.config_file 引用。
+# 单号时只保留所用账号的渠道和绑定，双号时两边都要登记 wechat_owner 与 wechat。本人号只读，助手号先保持 allow_send: false。
+# 复制到 git 之外的配置副本（如 $private/config/wechat.yaml），用 --wechat-config 指定。这里不写令牌。
+# 地址和令牌缺省时按 Hypo-WeChat 客户端约定查找：
+#   HYPO_WECHAT_URL、HYPO_WECHAT_TOKEN_FILE、HYPO_WECHAT_TOKEN，
+#   再到 ~/.config/hypo-wechat/client.toml 的 url、token_file。
+# 推荐使用只有 read,media 权限的令牌文件（0600）。
+# url: http://127.0.0.1:6180
+# token_file: ~/.config/hypo-wechat/read-token
+
+start_from: latest         # 首次启动：latest 只从现在起收；beginning 从事件日志开头补读
+forward_history: false     # 默认转发 live 和符合补收条件的 catchup
+recent_catchup_s: 43200    # 普通补收的发送时间窗口，0 表示关闭
+poll_interval_s: 2
+page_limit: 200
+push_batch_size: 100       # 每次送核心最多几条
+health_stale_s: 30
+fallback_catchup_s: 120    # 小号掉线前后，只在短窗口内接收共群补读
+attachment_max_bytes: 104857600  # 单个入站文件上限，默认 100 MiB，最高可设为 200 MiB
+attachment_pending_retry_delays_s: [0.5, 1.5, 3.0]  # 收取和补查的累计等待最多 5 秒，[] 表示关闭
+
+channels:
+  - channel_id: wechat_owner     # 本人大号
+    account: wechat-local        # Hypo-WeChat 账号 id（local-reader）
+    owner_names: []              # 正文里出现即算提到本人的称呼，如 群昵称
+    assistant_accounts: [wxid_assistant_example]  # 助手小号；大号群里 @ 小号时报 mentions_assistant
+    include_places: []           # 空表示全部会话
+    exclude_places: []
+    # suppress_places_when_channel_healthy:
+    #   wechat: ['示例共群@chatroom']   # 共群从 exclude_places 移到这里
+  - channel_id: wechat           # 助手小号
+    account: wechat              # Hypo-WeChat 账号 id（agent-wechat）
+    owner_accounts: [wxid_owner_example]      # 本人大号；小号上 @ 本人时报 mentions_owner
+    owner_names: []
+    assistant_names: []
+    allow_send: false            # 启用时配置独立 send_token_file 和发送白名单

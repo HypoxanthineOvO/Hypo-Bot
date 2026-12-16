@@ -1,0 +1,24 @@
+rules:
+  - {paths: ["hypo_agent/stickers/**"], level: small, domain: sticker, tags: [sticker, emotion]}
+  - {paths: ["hypo_agent/switchboard/batching.py"], level: small, domain: routing, tags: [batching, interrupt, backfill]}
+  - paths: ["hypo_agent/switchboard/routing.py", "hypo_agent/switchboard/tagging.py", "hypo_agent/inbox/paired_places.py"]
+    level: medium
+    domain: routing
+    tags: [chat, chime_in, paired, interrupt]
+  - paths: ["hypo_agent/switchboard/commentary.py", "hypo_agent/runtime/commentary_hook.py"]
+    level: small
+    domain: routing
+    tags: [commentary, interrupt, chat]
+  - {paths: ["hypo_agent/gate/peer_quota.py"], level: small, domain: gate, tags: [gate, privacy]}
+  - {paths: ["hypo_agent/gate/**", "hypo_agent/egress.py"], level: medium, domain: gate, tags: [gate, privacy]}
+  - {paths: ["hypo_agent/outbound/**"], level: medium, domain: outbound, tags: [gate, sticker, chat]}
+  - {paths: ["hypo_agent/followup/**"], level: small, domain: followup, tags: [followup, chat]}
+  - {paths: ["hypo_agent/runtime/**"], level: medium, domain: runtime, tags: [interrupt, commentary, chat]}
+  - paths: ["hypo_agent/judge/**", "hypo_agent/core/assembly.py", "hypo_agent/core/app.py", "hypo_agent/core/context.py",
+            "hypo_agent/runtime/context_inject.py", "hypo_agent/runtime/pi.py", "hypo_agent/config/profile_judges.yaml",
+            "hypo_agent/nodes/**", "prompts/**", "templates/*/prompts/**"]
+    level: large
+    tags: [chat, sticker, interrupt, gate]
+  - {paths: ["hypo_agent/tools/**", "hypo_agent/schema/**"], level: medium, domain: tools, tags: [gate, chat, interrupt, sticker]}
+  - {paths: ["adapters/**"], level: small, domain: channels, tags: [chat, sticker, interrupt]}
+  - {paths: ["hypo_agent/cli.py", "hypo_agent/stack*.py", "hypo_agent/logging_setup.py"], level: small}

@@ -1,0 +1,3 @@
+# Compatibility defaults for schedules using provider_model_map.
+excluded_providers: [claude, minimax]
+legacy_excluded_models: [claude]

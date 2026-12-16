@@ -1,0 +1,17 @@
+# 此处为分文件演示值。三套个人模板均开启 dry_run，接入真实账号时先保持演习模式。
+dry_run: false
+dry_run_channels: []
+dry_run_places: []
+review_categories: []
+ask_ttl_s: 3600
+enforce_label_levels: true
+block_owner_readonly_channels: true
+info_class_names:
+  money: 钱和付款
+  daily_plan: 每日计划
+  project_progress: 项目进展
+  project_file: 项目文件
+  ai_quota: AI 额度
+  schedule: 日程
+  chitchat: 闲聊
+  unclassified: 未分类

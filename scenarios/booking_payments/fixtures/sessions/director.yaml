@@ -1,0 +1,23 @@
+node: 主任
+cases:
+  - keywords: [几节, 付款, 多少钱]
+    expect: reply
+    steps:
+      - type: tool_call
+        data:
+          name: capability.call
+          arguments: {capability_id: booking.lessons.list, args: {}}
+      - type: tool_call
+        data:
+          name: capability.call
+          arguments: {capability_id: payments.records.query, args: {}}
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            target: {owner_tier: info, topic: 课程核对}
+            content: [{type: text, text: 样例课表有1节已确认课程，付款记录为500元；仅向本人汇报。}]
+  - expect: note
+    steps:
+      - type: text
+        data: {text: 已收到能力结果通知，这次不需要动作。}

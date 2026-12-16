@@ -1,0 +1,8 @@
+channels:
+  sim_wechat:
+    places:
+      - {id: owner-direct, kind: direct, title: 本人与助手的模拟私聊}
+      - {id: demo-group, kind: group, title: 研究讨论组}
+    senders:
+      - {account: owner-demo, display_name: 本人}
+      - {account: peer-demo, display_name: 示例导师}

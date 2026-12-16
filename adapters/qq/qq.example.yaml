@@ -1,0 +1,27 @@
+# 复制为外部配置包的 qq.yaml，在 adapters.qq.config_file 引用。
+# 个人 QQ 只读，保留 send_enabled: false。官方机器人另用 qqbot。
+# 复制到 git 之外的配置副本（如 $private/config/qq.yaml），用 --qq-config 指定。这里不写令牌。
+# 地址和令牌缺省时按 Hypo-QQ 客户端约定查找：
+#   HYPO_QQ_URL、HYPO_QQ_TOKEN_FILE、HYPO_QQ_TOKEN，
+#   再到 ~/.config/hypo-qq/client.toml 的 url、token_file。
+# 推荐使用只读权限的令牌文件（0600）。
+# url: http://127.0.0.1:6280
+# token_file: ~/.config/hypo-qq/read-token
+
+send_enabled: false        # 本版本只能为 false；写 true 配置校验直接失败
+start_from: latest         # 首次启动：latest 只从现在起收；beginning 从事件日志开头补读
+forward_history: false     # 默认转发 live 和补收窗口内的 catchup；true 时也转发 initial_import 等历史事件
+recent_catchup_s: 1800     # 补收窗口（秒，默认 30 分钟，0–86400），按消息原发时间计算；0 表示关闭
+poll_interval_s: 2
+page_limit: 200
+push_batch_size: 100       # 每次送核心最多几条
+health_stale_s: 30
+
+channels:
+  - channel_id: qq_owner     # 本人大号
+    account: qq-local        # Hypo-QQ 账号 id（Windows QQNT 本地库只读）
+    owner_names: []          # 正文里出现即算提到本人的称呼，如 群昵称
+    assistant_accounts: []   # 助手 QQ 官方机器人的 ID；群里 @ 它时报 mentions_assistant
+    include_places: []       # 空表示全部会话
+    exclude_places: []
+# 助手的官方机器人收发走 adapters/qqbot/（渠道 qq），不在这里配置。

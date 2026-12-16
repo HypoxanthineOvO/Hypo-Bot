@@ -1,0 +1,1 @@
+from hypo_agent.config.adapter_profile import adapter_settings as adapter_settings

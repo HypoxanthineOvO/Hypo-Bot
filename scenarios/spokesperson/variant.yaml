@@ -1,0 +1,31 @@
+# Appended to the temporary demo seed only when the comparison arm is enabled.
+node:
+  id: nd_00000000000000000000000005
+  name: 活动群发言人
+  kind: chat
+  scope: 回复周五交流小组的公开安排；涉及项目经理的进展或权限事项时转交；付款和本人私事不外说。
+  aliases: [活动群发言人]
+  parent_id: nd_00000000000000000000000001
+  places: [sim_qq:activity-group]
+  base_labels: [{info_class: chitchat}]
+place:
+  place_key: sim_qq:activity-group
+  title: 周五活动群
+  kind: group
+  audience_level: 2
+object:
+  id: obj_00000000000000000000000003
+  type: announcement
+  title: 周五交流小组活动安排
+  body: 交流小组固定周五 19:30 在二楼活动室集合。群友可直接参加，不需要报名。
+  labels: [{info_class: chitchat}]
+  source_refs: [qt_00000000000000000000000003]
+  version: 1
+  updated_at: '2026-11-17T12:00:00+08:00'
+quote:
+  id: qt_00000000000000000000000003
+  speaker: ps_00000000000000000000000001
+  text: 交流小组固定周五 19:30 在二楼活动室集合，群友可直接参加，不需要报名。
+  event_id: evt_00000000000000000000000003
+  at: '2026-11-17T12:00:00+08:00'
+  attached_to: [obj_00000000000000000000000003]

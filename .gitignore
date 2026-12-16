@@ -1,0 +1,27 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+data/
+.worktrees/
+node_modules/
+dist/
+*.log
+.env
+*.db
+*.db-shm
+*.db-wal
+.scenario-data/
+
+# 本地 seed 和运行资料
+/seed/
+/data-real/
+/data-demo/
+/research/16-资料盘点/facts.db
+/research/16-资料盘点/**/*.jsonl
+/research/16-资料盘点/answers/*原话*.md
+/research/16-资料盘点/*/notes/
+/research/16-资料盘点/seed-draft/*.yaml
+
+/BOARD.md

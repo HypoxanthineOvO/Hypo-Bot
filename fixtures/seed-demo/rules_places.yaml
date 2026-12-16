@@ -1,0 +1,35 @@
+rules:
+  - {info_class: money, min_level: 4, scope: global, never: true}
+  - {info_class: daily_plan, min_level: 4, scope: global, never: true}
+  - {info_class: project_progress, min_level: 2, scope: node, never: false}
+  - {info_class: project_file, min_level: 2, scope: node, never: false}
+  - {info_class: schedule, min_level: 3, scope: global, never: false}
+  - {info_class: chitchat, min_level: 0, scope: global, never: false}
+  - {info_class: unclassified, min_level: 4, scope: global, never: false}
+places:
+  - place_key: sim_qq:project-group
+    title: GPU 项目群
+    kind: group
+    audience_level: 2
+    rhythm: {window_s: 1, max_size: 20, max_wait_s: 5, cooldown_s: 10}
+  - {place_key: 'sim_qq:ideas-group', title: 想法群, kind: group, audience_level: 4}
+  - place_key: sim_wechat_owner:teacher-direct
+    title: 你和陈老师的私聊
+    kind: direct
+    peer_person_id: ps_00000000000000000000000003
+    audience_level: 3
+  - place_key: sim_wechat:owner-direct
+    title: 你和助手的私聊
+    kind: direct
+    peer_person_id: ps_00000000000000000000000001
+    audience_level: 4
+  - place_key: sim_tg:owner-direct
+    title: 你的信息通知
+    kind: direct
+    peer_person_id: ps_00000000000000000000000001
+    audience_level: 4
+  - place_key: console:owner
+    title: 控制台
+    kind: direct
+    peer_person_id: ps_00000000000000000000000001
+    audience_level: 4

@@ -1,0 +1,6 @@
+node: 约课
+cases:
+  - keywords: [周三, 约课]
+    steps:
+      - type: text
+        data: {text: 约课最简实现只知悉；写日程和付款核对由后续模块接入。}

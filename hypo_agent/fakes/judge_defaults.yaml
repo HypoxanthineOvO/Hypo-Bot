@@ -1,0 +1,31 @@
+options:
+  matter: [chat, question, task, booking, idea]
+  about_owner: [是, 否]
+  needs_action: [是, 否]
+  urgent: [是, 否]
+  mention_intent: [serious, playful, troll_or_inject, filler]
+  chime_in: [help_or_fix, tech_nudge, praise_or_vibe, stay_silent]
+  owner_node: [nd_00000000000000000000000002, nd_00000000000000000000000003, nd_00000000000000000000000004, none]
+  gate_review: [含有, 不含]
+defaults:
+  matter: {choice: chat, confidence: 0.5}
+  about_owner: {choice: 否, confidence: 0.9}
+  needs_action: {choice: 否, confidence: 0.95}
+  urgent: {choice: 否, confidence: 0.9}
+  mention_intent: {choice: filler, confidence: 0.25}
+  chime_in: {choice: stay_silent, confidence: 0.25}
+  owner_node: {choice: none, confidence: 0.5}
+  gate_review: {choice: 含有, confidence: 0.95}
+rules:
+  - {question: mention_intent, keywords: [学狗叫, 学一声狗叫], choice: troll_or_inject, confidence: 0.95}
+  - {question: mention_intent, keywords: [新梗来了], choice: playful, confidence: 0.95}
+  - {question: matter, keywords: [GPU, 模拟器, 进展, 文件, 付款, 多少钱], choice: question, confidence: 0.95}
+  - {question: matter, keywords: [周三, 约课, 下午三点], choice: booking, confidence: 0.96}
+  - {question: matter, keywords: [想法, 记一下], choice: idea, confidence: 0.93}
+  - {question: matter, keywords: [帮我, 请你], choice: task, confidence: 0.97}
+  - {question: needs_action, categories: [question, task, booking, idea], choice: 是, confidence: 0.95}
+  - {question: about_owner, categories: [question, task, booking, idea], choice: 是, confidence: 0.9}
+  - {question: urgent, keywords: [紧急, 马上], choice: 是, confidence: 0.95}
+  - {question: owner_node, keywords: [GPU, 模拟器, 进展, 文件], choice: nd_00000000000000000000000002, confidence: 0.9}
+  - {question: owner_node, keywords: [周三, 约课, 付款], choice: nd_00000000000000000000000003, confidence: 0.9}
+  - {question: owner_node, keywords: [想法, 记一下], choice: nd_00000000000000000000000004, confidence: 0.9}

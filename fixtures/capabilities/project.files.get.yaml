@@ -1,0 +1,10 @@
+data:
+  files:
+    - id: fil_00000000000000000000000001
+      name: GPU 项目说明.txt
+      mime: text/plain
+      text: |
+        GPU 项目演示附件
+        这是演示项目文件，不含真实项目数据。
+        本附件仅用于验证能力调用、标签与文件传输。
+      labels: [{info_class: project_file}]

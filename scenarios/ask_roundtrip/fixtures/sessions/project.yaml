@@ -1,0 +1,20 @@
+node: GPU 模拟器项目
+cases:
+  - expect: reply
+    steps:
+      - type: tool_call
+        data:
+          name: capability.call
+          arguments: {capability_id: project.files.get, args: {project: gpu}}
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            kind: file
+            target: {place: $reply_place}
+            extra_labels: [{info_class: project_file, node_id: nd_00000000000000000000000002}]
+            content: [{type: file, file_id: '$tool_0.data.files.0.id'}]
+  - expect: note
+    steps:
+      - type: text
+        data: {text: 已知悉本人的答复。}

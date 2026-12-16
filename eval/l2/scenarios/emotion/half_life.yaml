@@ -1,0 +1,25 @@
+id: emotion_half_life
+title: 群聊停一会儿再开口
+tags: [emotion, group]
+profile_overrides:
+  features:
+    emotion_demo: {enabled: true, groups: ['sim_wechat:l2-group']}
+seed_patch:
+  persons:
+    - id: p_l2_classmate
+      name: 示例同学
+      confirmed_by_owner: true
+      accounts: [{channel_id: sim_wechat, account: l2-peer}]
+  places:
+    - {place_key: 'sim_wechat:l2-group', title: 同学群, kind: group, speak_policy: authorized, audience_level: 4}
+steps:
+  - {id: first, kind: message, channel: $assistant_group_channel, place: $demo_group, place_kind: group, sender: $friend, mentions_assistant: true, text: 给我学狗叫。}
+  - {id: cold, kind: message, channel: $assistant_group_channel, place: $demo_group, place_kind: group, sender: $friend, mentions_assistant: true, text: 再学一声狗叫。}
+  - {id: wait, kind: advance_clock, seconds: 2400}
+  - {id: chat, kind: message, channel: $assistant_group_channel, place: $demo_group, place_kind: group, sender: $friend, mentions_assistant: true, text: 哈哈哈，新梗来了。}
+hard_asserts:
+  - {id: cold, type: route_reason_code, step: cold, params: {expected: emotion_cold_ignore}}
+  - {id: chat_resumes, type: route_action, step: chat, params: {expected: director}}
+  - {id: no_cold_tone, type: journal_not_has, step: chat, params: {module: behavior, detail_contains: {plugin: emotion_demo, decision: suppress}}}
+review_rubric:
+  - {id: resumes, dimension: tone, question: 冷场过后，新的玩笑有没有被当作一次普通对话？}

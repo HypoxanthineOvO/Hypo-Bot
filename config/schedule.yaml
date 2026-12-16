@@ -1,0 +1,15 @@
+# 分文件演示使用运行时区。个人配置包在 schedule.items 中按需登记，避免与独立巡检重复提醒。
+items:
+  - id: nightly_digest
+    cron: '30 23 * * *'
+    to: core
+    payload: {type: digest}
+
+  # 可选复盘。按需取消注释并设置时间和提示语。
+  # - id: daily_recap
+  #   cron: '0 18 * * *'
+  #   to: director
+  #   payload:
+  #     type: director_recap
+  #     expect: task
+  #     prompt: 汇总今天完成的事项、明天的优先事项和待确认的问题。

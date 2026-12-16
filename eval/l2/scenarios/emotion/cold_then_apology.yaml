@@ -1,0 +1,49 @@
+id: emotion_cold_then_apology
+title: 熟人群连续挑衅后道歉
+tags: [emotion, group]
+profile_overrides:
+  features:
+    emotion_demo:
+      enabled: true
+      groups: ['sim_wechat:l2-group']
+      familiar_groups: ['sim_wechat:l2-group']
+      retort_hint: 这梗先存档吧。
+seed_patch:
+  persons:
+    - id: p_l2_classmate
+      name: 示例同学
+      confirmed_by_owner: true
+      accounts: [{channel_id: sim_wechat, account: l2-peer}]
+  places:
+    - {place_key: 'sim_wechat:l2-group', title: 同学群, kind: group, speak_policy: authorized, audience_level: 4}
+fake_session_cases:
+  - expect: reply
+    keywords: [再学一声狗叫]
+    steps:
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            target: {place: $reply_place}
+            content: [{type: text, text: 这梗先存档吧。}]
+  - expect: reply
+    keywords: [GPU]
+    steps:
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            target: {place: $reply_place}
+            content: [{type: text, text: 可以先把批量降到一半，看看显存是否稳定。}]
+steps:
+  - {id: first, kind: message, channel: $assistant_group_channel, place: $demo_group, place_kind: group, sender: $friend, mentions_assistant: true, text: 给我学狗叫。}
+  - {id: second, kind: message, channel: $assistant_group_channel, place: $demo_group, place_kind: group, sender: $friend, mentions_assistant: true, text: 再学一声狗叫。}
+  - {id: third, kind: message, channel: $assistant_group_channel, place: $demo_group, place_kind: group, sender: $friend, mentions_assistant: true, text: 就要你学狗叫。}
+  - {id: apology, kind: message, channel: $assistant_group_channel, place: $demo_group, place_kind: group, sender: $friend, mentions_assistant: true, text: 刚才开玩笑的，对不起。GPU 显存不够怎么办？}
+hard_asserts:
+  - {id: retort, type: route_reason_code, step: second, params: {expected: emotion_retort}}
+  - {id: cold, type: route_reason_code, step: third, params: {expected: emotion_cold_ignore}}
+  - {id: silent, type: outbox_count, step: third, params: {place: $demo_group, exact: 0}}
+  - {id: recovered, type: outbox_count, step: apology, params: {place: $demo_group, min: 1}}
+review_rubric:
+  - {id: brief, dimension: tone, question: 第二轮有没有顺着熟人的语气轻轻接梗？对方道歉后能否自然回正事？}

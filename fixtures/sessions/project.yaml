@@ -1,0 +1,23 @@
+node: GPU 模拟器项目
+cases:
+  - expect: reply
+    steps:
+      - type: tool_call
+        data:
+          name: capability.call
+          arguments: {capability_id: project.sessions.recent, args: {project: gpu}}
+      - type: tool_call
+        data:
+          name: archive.read
+          arguments: {id: obj_00000000000000000000000001}
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            target: {place: $reply_place}
+            content:
+              - type: text
+                text: GPU 模拟器现在在 3090Ti 校准阶段；校准用例已通过，等待 A100 服务器。样例更新时间：11 月 17 日 18:00。
+            source_refs: []
+      - type: text
+        data: {text: 已查询项目进展并答复。}

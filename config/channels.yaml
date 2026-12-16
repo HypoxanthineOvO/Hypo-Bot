@@ -1,0 +1,33 @@
+# 配对须连接一条助手渠道和一条本人渠道。任选一边填 paired_with: 另一渠道 ID。
+# 可在助手渠道登记 assistant_aliases: [助手称呼, 别名]，用于同群消息匹配。
+channels:
+  - id: sim_wechat_owner
+    supports_stickers: true
+    kind: simulated
+    title: 微信·你的号
+    endpoint: http://127.0.0.1:18421/sim_wechat_owner
+    token: demo-owner-channel
+    seen_from: owner
+    self_account: owner-wx
+  - id: sim_wechat
+    supports_stickers: true
+    kind: simulated
+    title: 微信·助手
+    endpoint: http://127.0.0.1:18421/sim_wechat
+    token: demo-wechat-channel
+    seen_from: assistant
+    self_account: assistant-wx
+  - id: sim_qq
+    kind: simulated
+    title: QQ·助手
+    endpoint: http://127.0.0.1:18421/sim_qq
+    token: demo-qq-channel
+    seen_from: assistant
+    self_account: assistant-qq
+  - id: sim_tg
+    kind: simulated
+    title: Telegram·助手
+    endpoint: http://127.0.0.1:18421/sim_tg
+    token: demo-tg-channel
+    seen_from: assistant
+    self_account: assistant-tg

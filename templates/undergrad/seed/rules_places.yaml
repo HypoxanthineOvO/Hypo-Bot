@@ -1,0 +1,14 @@
+rules:
+  - {info_class: unclassified, min_level: 4, scope: global}
+places:
+  - place_key: "sim_wechat:demo-group"
+    title: 课程与社团小组
+    kind: group
+    speak_policy: silent
+    profile:
+      purpose: 课程安排、作业截止、社团活动和同学协作
+  - place_key: "sim_wechat:owner-direct"
+    title: 本人与助手的模拟私聊
+    kind: direct
+    peer_person_id: p_demo_owner
+    audience_level: 4

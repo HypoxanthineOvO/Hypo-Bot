@@ -1,0 +1,81 @@
+# 仅在已安装外部服务时合入 capabilities.capabilities。保留共享锚点，去重默认写入本地索引。
+capabilities:
+  - id: media.video.analyze
+    title: 多模态视频与媒体理解（全局摘要）
+    description: 分析本地视频、音频、图片或公开视频链接，产出时间戳字幕与关键帧摘要索引
+    input_schema:
+      type: object
+      properties:
+        source: {type: string}
+        question: {type: string}
+        max_keyframes: {type: integer}
+      required: [source]
+    output_schema: {type: object}
+    effect: read
+    labels: [{info_class: media_content}]
+    supports_status_query: true
+    # 五项能力共用本机传输。使用私有 Unix socket 时保留 endpoint 并填写绝对路径。
+    transport: &media_radar_transport
+      type: http
+      endpoint: http://127.0.0.1:18890
+      # unix_socket: /path/to/hypo-media-radar/service.sock
+  - id: media.video.inspect
+    title: 视频片段按时间戳精查
+    description: 基于已有 analysis_id 精查指定时间段的字幕与局部关键帧
+    input_schema:
+      type: object
+      properties:
+        analysis_id: {type: string}
+        start_sec: {type: number}
+        end_sec: {type: number}
+        question: {type: string}
+      required: [analysis_id, start_sec, end_sec]
+    output_schema: {type: object}
+    effect: read
+    labels: [{info_class: media_content}]
+    supports_status_query: true
+    transport: *media_radar_transport
+  # WebBridge 使用专用无登录态 Chrome profile，配置见 MEDIA_RADAR_INTEGRATION_NOTES.md。
+  - id: wechat.article.read
+    title: 转发微信公众号文章单篇阅读
+    description: 通过专用隔离浏览器低频串行读取单篇公众号文章正文与配图，遇验证码返回 needs_human
+    input_schema:
+      type: object
+      properties:
+        url: {type: string}
+        title_hint: {type: string}
+      required: [url]
+    output_schema: {type: object}
+    effect: read
+    labels: [{info_class: web_article}]
+    supports_status_query: true
+    transport: *media_radar_transport
+  - id: radar.event.dedup
+    title: 跨源事件去重检查
+    description: 基于 URL 归一化、实体指纹与语义相似度判定条目是否重复或属于新进展，默认向本地索引登记新事件或进展
+    input_schema:
+      type: object
+      properties:
+        item: {type: object}
+        record_if_unique: {type: boolean, default: true}
+      required: [item]
+    output_schema: {type: object}
+    effect: write
+    gate: free
+    labels: [{info_class: radar_state}]
+    supports_status_query: true
+    transport: *media_radar_transport
+  - id: radar.share.present
+    title: 群内自然分享文案与配图呈现
+    description: 将长文或原帖压缩为第一人称短评、精选配图与相关性说明，默认省略长链接
+    input_schema:
+      type: object
+      properties:
+        item: {type: object}
+        persona: {type: object}
+      required: [item]
+    output_schema: {type: object}
+    effect: read
+    labels: [{info_class: group_share}]
+    supports_status_query: true
+    transport: *media_radar_transport

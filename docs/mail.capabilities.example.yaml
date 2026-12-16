@@ -1,0 +1,124 @@
+# 将所需列表项合入个人配置包的 capabilities.capabilities，换成实际套接字绝对路径。
+# 共用传输和标签锚点；删减时将锚点移到保留的第一项。
+capabilities:
+  - id: mail.search
+    title: 搜索邮件
+    description: 查询归档，live 需要 Hypo-Mail HTTP
+    input_schema:
+      type: object
+      properties:
+        query: {type: string}
+        account: {type: string}
+        sender: {type: string}
+        days: {type: integer, minimum: 1, maximum: 365}
+        important_only: {type: boolean}
+        live: {type: boolean}
+        limit: {type: integer, minimum: 1, maximum: 30}
+    output_schema: {type: object}
+    effect: read
+    labels: &private [{info_class: readonly_private}]
+    supports_status_query: true
+    transport: &mail
+      type: http
+      endpoint: http://localhost
+      unix_socket: /absolute/path/to/profile/data/mail-service/service.sock
+  - id: mail.read
+    title: 读取邮件
+    description: 按搜索结果中的邮件 ID 读取正文
+    input_schema:
+      type: object
+      properties:
+        mail_id: {type: string}
+        max_chars: {type: integer, minimum: 200, maximum: 65536}
+      required: [mail_id]
+    output_schema: {type: object}
+    effect: read
+    labels: *private
+    supports_status_query: true
+    transport: *mail
+
+  # 以下四项需要在服务配置中设置 mail_origin。
+  - id: mail.accounts
+    title: 查询邮箱
+    description: 列出同步账号
+    input_schema: {type: object, properties: {}}
+    output_schema: {type: object}
+    effect: read
+    labels: *private
+    supports_status_query: true
+    transport: *mail
+  - id: mail.sync
+    title: 同步邮件
+    description: 只读访问邮箱并更新本机归档
+    input_schema:
+      type: object
+      properties:
+        account: {type: string}
+        days: {type: integer, minimum: 1, maximum: 365}
+    output_schema: {type: object}
+    effect: read
+    labels: *private
+    supports_status_query: true
+    transport: *mail
+  - id: mail.attachments
+    title: 查询附件
+    description: 按邮件 ID 列出附件
+    input_schema:
+      type: object
+      properties: {mail_id: {type: string}}
+      required: [mail_id]
+    output_schema: {type: object}
+    effect: read
+    labels: *private
+    supports_status_query: true
+    transport: *mail
+  - id: mail.download_attachment
+    title: 下载附件
+    description: 按文件名或部件编号将附件保存到 Core 文件目录
+    input_schema:
+      type: object
+      properties:
+        mail_id: {type: string}
+        part_index: {type: integer, minimum: 1}
+        filename: {type: string}
+      required: [mail_id]
+      oneOf: [{required: [part_index]}, {required: [filename]}]
+    output_schema: {type: object}
+    effect: read
+    labels: *private
+    supports_status_query: true
+    transport: *mail
+
+  # 仅在已配置 SMTP 且主人要求启用时登记。
+  - id: mail.send
+    title: 发送邮件
+    description: 主任根据本人私聊指示预览或发送邮件，多账号时建议指定 account
+    input_schema:
+      type: object
+      properties:
+        account: {type: string}
+        to: &addresses {type: array, items: {type: string}}
+        cc: *addresses
+        bcc: *addresses
+        subject: {type: string}
+        body: {type: string, minLength: 1}
+        html: {type: string}
+        reply_to_mail_id: {type: string}
+        attachments:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            properties:
+              file_id: {type: string}
+              local_path: {type: string, description: 已获准读取的本机绝对路径}
+            oneOf: [{required: [file_id]}, {required: [local_path]}]
+            additionalProperties: false
+        dry_run: {type: boolean}
+      required: [body]
+    output_schema: {type: object}
+    effect: write
+    gate: ask
+    labels: *private
+    supports_status_query: true
+    transport: *mail

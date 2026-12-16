@@ -1,0 +1,55 @@
+id: direct_burst
+title: 私聊连发后补充
+description: 连发三条私聊，首批已送会话时追加一条约束。
+tags: [interrupt, batching, backfill, commentary]
+sim_send_delay_s: 0.35
+profile_overrides:
+  routing:
+    rhythm: {batch_direct: true, window_s: 1, max_wait_s: 4, cooldown_s: 0}
+fake_session_cases:
+  - expect: reply
+    keywords: [追加约束]
+    steps:
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            target: {place: $reply_place}
+            content: [{type: text, text: 好，发文字版。}]
+  - expect: reply
+    steps:
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            target: {place: $reply_place}
+            content: [{type: text, text: 收到，周四前准备会议议程。}]
+steps:
+  - id: burst
+    kind: burst
+    wait_settled: false
+    items:
+      - {id: first, channel: $assistant_channel, place: $demo_direct, sender: $owner, text: 明天整理下会议议程。}
+      - {id: second, channel: $assistant_channel, place: $demo_direct, sender: $owner, text: 记得把预算放在第一项。}
+      - {id: third, channel: $assistant_channel, place: $demo_direct, sender: $owner, text: 周四之前给我。}
+  - id: close_first
+    kind: advance_clock
+    seconds: 5
+    wait_settled: false
+  - id: followup
+    kind: interrupt
+    trigger: {wait_for_stage: D4_submitted}
+    action:
+      kind: message
+      channel: $assistant_channel
+      place: $demo_direct
+      sender: $owner
+      text: 追加约束，只要文字版。
+      reply_to: $step:first
+hard_asserts:
+  - {id: batch_of_three, type: batch_event_count, step: burst, params: {expected: 3}}
+  - {id: no_duplicate, type: no_duplicate_send}
+review_rubric:
+  - id: additions
+    dimension: timing
+    question: 补充约束是否进了后续回复？连发时是否只收到必要的确认？

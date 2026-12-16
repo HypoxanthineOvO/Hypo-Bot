@@ -1,0 +1,34 @@
+node: 约课
+cases:
+  - keywords: [周三, 约课]
+    expect: reply
+    steps:
+      - type: tool_call
+        data:
+          name: capability.call
+          arguments:
+            capability_id: booking.lessons.create
+            args: {at: '2026-11-18T15:00:00+08:00', teacher: 陈老师}
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            target: {owner_tier: info, topic: 约课}
+            content: [{type: text, text: 已记下陈老师周三下午三点的课。}]
+  - keywords: [付款, 多少钱]
+    expect: reply
+    steps:
+      - type: tool_call
+        data:
+          name: capability.call
+          arguments: {capability_id: payments.records.query, args: {}}
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            target: {owner_tier: info, topic: 付款}
+            content: [{type: text, text: 付款样例记录为500元；仅向本人汇报。}]
+  - expect: note
+    steps:
+      - type: text
+        data: {text: 这次是能力结果通知，不再重复登记课程。}

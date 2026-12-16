@@ -1,0 +1,12 @@
+# 将列表追加到外部 hypo-bot.yaml 的 channels.channels，保留 Sim。
+# 官方 QQ Bot v2 使用应用 OpenID，不能用个人 QQ 号替代。先保持白名单为空，核对授权范围后再开放。
+# 单文件配置包可把 token 占位符换成 "${HYPO_QQBOT_CHANNEL_TOKEN}"，双号分别设置。分文件模式请在私有副本中填入不同的随机值。
+channels:
+  - id: qq
+    kind: real
+    title: MyAssistant
+    endpoint: http://127.0.0.1:18436/qq
+    token: REPLACE_WITH_CORE_CHANNEL_TOKEN
+    seen_from: assistant
+    self_account: REPLACE_WITH_QQ_BOT_ACCOUNT
+    enabled: true

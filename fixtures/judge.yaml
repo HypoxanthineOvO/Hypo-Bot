@@ -1,0 +1,19 @@
+defaults:
+  matter: {choice: chat, confidence: 0.5}
+  about_owner: {choice: '否', confidence: 0.9}
+  needs_action: {choice: '否', confidence: 0.95}
+  urgent: {choice: '否', confidence: 0.9}
+  owner_node: {choice: none, confidence: 0.5}
+  gate_review: {choice: 含有, confidence: 0.95}
+rules:
+  - {question: matter, keywords: [GPU, 模拟器, 进展, 文件], choice: question, confidence: 0.95}
+  - {question: matter, keywords: [周三, 约课, 下午三点], choice: booking, confidence: 0.96}
+  - {question: matter, keywords: [想法, 记一下], choice: idea, confidence: 0.93}
+  - {question: matter, keywords: [帮我, 请你], choice: task, confidence: 0.97}
+  - {question: matter, keywords: [付款, 多少钱], choice: question, confidence: 0.96}
+  - {question: needs_action, keywords: [GPU, 模拟器, 进展, 文件, 周三, 约课, 下午三点, 想法, 记一下, 帮我, 请你, 付款, 多少钱], choice: '是', confidence: 0.95}
+  - {question: about_owner, keywords: [GPU, 模拟器, 进展, 文件, 周三, 约课, 想法, 帮我, 付款], choice: '是', confidence: 0.9}
+  - {question: urgent, keywords: [紧急, 马上], choice: '是', confidence: 0.95}
+  - {question: owner_node, keywords: [GPU, 模拟器, 进展, 文件], choice: nd_00000000000000000000000002, confidence: 0.9}
+  - {question: owner_node, keywords: [周三, 约课, 付款], choice: nd_00000000000000000000000003, confidence: 0.9}
+  - {question: owner_node, keywords: [想法, 记一下], choice: nd_00000000000000000000000004, confidence: 0.9}

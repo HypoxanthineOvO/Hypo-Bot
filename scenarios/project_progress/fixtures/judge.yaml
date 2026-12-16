@@ -1,0 +1,3 @@
+default: {choice: chat, confidence: 0.5}
+rules:
+  - {keywords: [GPU, 模拟器], choice: question, confidence: 0.95}

@@ -1,0 +1,3 @@
+default: {choice: idea, confidence: 0.95}
+rules:
+  - {keywords: [想法], choice: idea, confidence: 0.98}

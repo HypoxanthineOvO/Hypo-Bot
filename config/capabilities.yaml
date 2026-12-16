@@ -1,0 +1,48 @@
+# 本文件只含演示夹具，live 配置不要复制这些条目。邮件与 Media-Radar 的独立示例见 docs/。
+capabilities:
+  - id: booking.lessons.list
+    title: 查询课程
+    description: 读取课程记录
+    input_schema: {type: object}
+    output_schema: {type: object}
+    effect: read
+    labels: [{info_class: schedule}]
+    supports_status_query: true
+    transport: {type: fixture, endpoint: booking.lessons.list.yaml}
+  - id: booking.lessons.create
+    title: 记录课程
+    description: 按调用编号只建立一节课
+    input_schema: {type: object}
+    output_schema: {type: object}
+    effect: write
+    gate: free
+    labels: [{info_class: schedule}]
+    supports_status_query: true
+    transport: {type: fixture, endpoint: booking.lessons.create.yaml}
+  - id: payments.records.query
+    title: 查询付款
+    description: 读取付款样例
+    input_schema: {type: object}
+    output_schema: {type: object}
+    effect: read
+    labels: [{info_class: money}]
+    supports_status_query: true
+    transport: {type: fixture, endpoint: payments.records.query.yaml}
+  - id: project.sessions.recent
+    title: 查询项目进展
+    description: 读取最近执行会话的阶段、状态和时间
+    input_schema: {type: object}
+    output_schema: {type: object}
+    effect: read
+    labels: [{info_class: project_progress}]
+    supports_status_query: true
+    transport: {type: fixture, endpoint: project.sessions.recent.yaml}
+  - id: project.files.get
+    title: 获取项目文件
+    description: 返回带标签的样例附件
+    input_schema: {type: object}
+    output_schema: {type: object}
+    effect: read
+    labels: [{info_class: project_file}]
+    supports_status_query: true
+    transport: {type: fixture, endpoint: project.files.get.yaml}

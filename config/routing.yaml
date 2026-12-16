@@ -1,0 +1,25 @@
+direct_threshold: 0.8
+needs_action_threshold: 0.7
+about_owner_threshold: 0.7
+candidate_limit: 10
+quick_ack_text: ""
+quick_ack_threshold: 0.9
+rhythm: {window_s: 1, max_size: 20, max_wait_s: 5, cooldown_s: 10}
+
+# 跨号代接需要已配对的本人和助手渠道，助手号须有可发送的私聊。
+# 延时接话还需要开启 followup.enabled 和 followup.route_to_director。
+# stand_in:
+#   enabled: false
+#   # 只为私聊代接配对，已设 paired_with 的渠道沿用全局配对。
+#   channel_pairs: {sim_wechat_owner: sim_wechat}
+#   intimate_tiers: [partner, family, intimate]
+#   soft_busy_preview_grace_s: 300
+#   cooldown_s: 1200
+# followup:
+#   default_tier: normal
+#   tiers:
+#     on_call: {timeout_s: 180, keywords: [值班], priority: true}
+# knowledge:
+#   categories:
+#     decision: {title: 决定, keywords: [决定, 确认采用]}
+#     ticket: {title: 工单, pattern: '工单 ([A-Z0-9]+)', key: match}

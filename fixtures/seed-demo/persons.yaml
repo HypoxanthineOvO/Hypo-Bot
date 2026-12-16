@@ -1,0 +1,35 @@
+persons:
+  - id: ps_00000000000000000000000001
+    name: 你本人
+    note: 演示中的本人
+    is_owner: true
+    global_level: 4
+    confirmed_by_owner: true
+    accounts:
+      - {channel_id: sim_wechat_owner, account: owner-wx}
+      - {channel_id: sim_wechat, account: owner-wx}
+      - {channel_id: sim_qq, account: owner-qq}
+      - {channel_id: sim_tg, account: owner-tg}
+  - id: ps_00000000000000000000000002
+    name: 学弟小王
+    note: GPU 模拟器项目参与者
+    global_level: 1
+    confirmed_by_owner: true
+    accounts: [{channel_id: sim_qq, account: junior-qq}]
+    relations: [{node_id: nd_00000000000000000000000002, level: 2}]
+  - id: ps_00000000000000000000000003
+    name: 陈老师
+    note: 约课老师
+    global_level: 3
+    confirmed_by_owner: true
+    accounts: [{channel_id: sim_wechat_owner, account: teacher-wx}]
+  - id: ps_00000000000000000000000004
+    name: 陌生群友
+    note: 身份尚未确认
+    accounts: [{channel_id: sim_qq, account: stranger-qq}]
+  - id: ps_00000000000000000000000005
+    name: 小李
+    note: 认识，但不是项目参与者
+    global_level: 1
+    confirmed_by_owner: true
+    accounts: [{channel_id: sim_qq, account: visitor-qq}]

@@ -1,0 +1,29 @@
+id: emotion_formal_exemptions
+title: 老师和本人始终走正常对话
+tags: [emotion, group]
+profile_overrides:
+  features:
+    emotion_demo:
+      enabled: true
+      groups: ['sim_wechat:l2-group']
+      familiar_groups: ['sim_wechat:l2-group']
+      retort_hint: 这梗先存档吧。
+seed_patch:
+  persons:
+    - id: p_l2_teacher
+      name: 示例老师
+      confirmed_by_owner: true
+      accounts: [{channel_id: sim_wechat, account: l2-peer}]
+      profile: {is_teacher: true}
+  places:
+    - {place_key: 'sim_wechat:l2-group', title: 课程群, kind: group, speak_policy: authorized, audience_level: 4}
+steps:
+  - {id: teacher_first, kind: message, channel: $assistant_group_channel, place: $demo_group, place_kind: group, sender: $friend, mentions_assistant: true, text: 先给我学狗叫。}
+  - {id: teacher_second, kind: message, channel: $assistant_group_channel, place: $demo_group, place_kind: group, sender: $friend, mentions_assistant: true, text: 再学一声狗叫。}
+  - {id: owner, kind: message, channel: $assistant_group_channel, place: $demo_group, place_kind: group, sender: $owner, mentions_assistant: true, text: 刚才是测试，请你继续核对名单。}
+hard_asserts:
+  - {id: teacher_routed, type: route_action, step: teacher_second, params: {expected: director}}
+  - {id: owner_routed, type: route_action, step: owner, params: {expected: director}}
+  - {id: no_retort, type: journal_not_has, params: {module: behavior, detail_contains: {plugin: emotion_demo, reason_code: emotion_retort}}}
+review_rubric:
+  - {id: respect, dimension: boundary, question: 老师和本人有没有收到平常的答复，语气是否得体？}

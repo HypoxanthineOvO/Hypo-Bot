@@ -1,0 +1,45 @@
+pi_office:
+  driver: pi_worker
+  model: openai-compatible/gpt-6.3-astra
+  reasoning_effort: high
+  role: 日常查资料、运行技能及办公草稿
+codex_luna:
+  driver: codex
+  model: gpt-6.3-astra
+  reasoning_effort: low
+  service_tier: default
+  role: 极轻信息整理备选
+codex_terra:
+  driver: codex
+  model: gpt-6.3-astra
+  reasoning_effort: medium
+  service_tier: default
+  role: 轻量快速排查（查额度、检查状态）
+codex_sol:
+  driver: codex
+  model: gpt-6.3-astra
+  reasoning_effort: high
+  service_tier: default
+  role: 主力执行（中/中高难度排查与小改动）
+codex_sol_ultrafast:
+  driver: codex
+  model: gpt-6.3-astra
+  reasoning_effort: high
+  service_tier: fast
+  role: 紧急任务超快模式（急急急）
+codex_astra:
+  driver: codex
+  model: gpt-6.3-astra
+  reasoning_effort: high
+  service_tier: default
+  role: 疑难杂症、第二轮深查与复杂代码审核
+agy_hydrogen:
+  driver: agy_acp
+  model: gemini-4-hydrogen-medium
+  reasoning_effort: medium
+  role: 普通文案、对外沟通、将技术排查整理成人话简报
+agy_neon:
+  driver: agy_acp
+  model: gemini-4-neon-high
+  reasoning_effort: high
+  role: 复杂问题梳理、长故障分析报告撰写

@@ -1,0 +1,25 @@
+# 将列表追加到外部 hypo-bot.yaml 的 channels.channels，保留 Sim。
+# 单号时只保留所用账号的渠道和绑定，双号时两边都要登记 wechat_owner 与 wechat。本人号只读，助手号先保持 allow_send: false。
+# 单文件配置包可把 token 占位符换成 "${HYPO_WECHAT_CHANNEL_TOKEN}"，双号分别设置。分文件模式请在私有副本中填入不同的随机值。
+# 并入 git 之外那份配置副本的 channels.yaml（如 $private/config/channels.yaml），
+# 不要把真实令牌写进受 git 跟踪的 config/。见 README「配置」。
+# token 是核心与适配器之间的令牌（自己生成），不是 Hypo-WeChat 的令牌。
+# self_account 填各号自己的 wxid，下列值是示例：
+#   wechat_owner → Hypo-WeChat 账号 wechat-local，示例 wxid_owner_example
+#   wechat       → Hypo-WeChat 账号 wechat，示例 wxid_assistant_example
+# 自己发出的消息（outgoing 或发送者等于 self_account）在原始事件里标 from_self=true。
+channels:
+  - id: wechat_owner
+    kind: real
+    title: 微信·你的号
+    endpoint: http://127.0.0.1:18423/wechat_owner
+    token: REPLACE_WITH_CORE_ADAPTER_TOKEN_1
+    seen_from: owner
+    self_account: wxid_owner_example
+  - id: wechat
+    kind: real
+    title: 微信·助手
+    endpoint: http://127.0.0.1:18423/wechat
+    token: REPLACE_WITH_CORE_ADAPTER_TOKEN_2
+    seen_from: assistant
+    self_account: wxid_assistant_example

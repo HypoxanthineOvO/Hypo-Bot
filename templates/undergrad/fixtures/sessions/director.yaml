@@ -1,0 +1,4 @@
+node: director
+cases:
+  - steps:
+      - {type: text, data: {text: 已收到这条模拟消息。}}

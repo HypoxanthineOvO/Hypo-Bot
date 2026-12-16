@@ -1,0 +1,10 @@
+# 列表追加到 hypo-bot.yaml 的 channels.channels。两进程共用环境变量。
+# 分文件 channels.yaml 不展开变量，须在私有副本填入独立的渠道令牌。
+channels:
+  - id: tg
+    kind: real
+    title: Telegram
+    endpoint: http://127.0.0.1:18425/tg
+    token: "${HYPO_TG_CHANNEL_TOKEN}"
+    seen_from: assistant
+    self_account: "123456789"

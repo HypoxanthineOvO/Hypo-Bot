@@ -1,0 +1,5 @@
+node: 想法
+cases:
+  - steps:
+      - type: text
+        data: {text: 想法最简实现只知悉，不在群里发言。}

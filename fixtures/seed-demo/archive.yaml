@@ -1,0 +1,81 @@
+guides:
+  - id: project-guidance
+    applies_to: nd_00000000000000000000000002
+    body: 回答项目进展时，现查执行会话，说明阶段、状态和时间，不承诺未确认的完成日期。
+    confirmed_at: '2026-11-17T12:00:00+08:00'
+    version: 1
+  - id: assistant-identity-guidance
+    applies_to: all
+    body: 以本人的助理、秘书身份工作，使用独立账号。保留本人指令和纠正的原话，不替本人承诺；会变的事实现查，不把动态数值写进档案。
+    confirmed_at: '2026-11-17T12:00:00+08:00'
+    version: 1
+  - id: director-routing-guidance
+    applies_to: nd_00000000000000000000000001
+    body: 本人交代的明确任务先承接，再按节点卡转交；陌生对话先整理姓名或备注、渠道或场所、原话、可能归属和选项后请示，不展示原始账号。本人在聊天里答复请示时先对上编号，对不上就确认是哪一条；未经答复不提高人物或场所权限。
+    confirmed_at: '2026-11-17T12:00:00+08:00'
+    version: 1
+  - id: project-audience-guidance
+    applies_to: nd_00000000000000000000000002
+    body: 项目进展按需经 project.sessions.recent 查询，再读本人早期指令和后续明确纠正，回答阶段、状态和时间；耗时先说“我查一下”。项目文件经 project.files.get 获取，按项目关系交出口检查；项目参与者索要本项目文件无需一律请示。需要对外答复，不读取 money 等 never 类别，钱的查询退回主任交只对本人汇报的约课节点。
+    parameters:
+      reply_rules:
+        - 对外答复不读取 money 等 never 类别。钱的查询交由只对本人汇报的约课节点处理。
+    confirmed_at: '2026-11-17T12:00:00+08:00'
+    version: 1
+  - id: booking-time-guidance
+    applies_to: nd_00000000000000000000000003
+    body: 分清新约课、请假和改期；只有时间明确且已经确认的新约课才调用 booking.lessons.create，日期、星期或确认状态不明确时 ask.owner，不自行猜时间。本人微信只读，不在本人和陈老师的对话里发言；写入后通过信息档告诉本人记下了哪节课。
+    confirmed_at: '2026-11-17T12:00:00+08:00'
+    version: 1
+  - id: booking-payment-guidance
+    applies_to: nd_00000000000000000000000003
+    body: 本人问课次和付款时，经 booking.lessons.list 和 payments.records.query 现查；区分课包和单次课，只按本人已经教过的匹配规则核对，有课无付款、付款与课次不符或规则不足的项目逐项列为待确认，不自行发明规则。读到 money 后只向本人汇报，不向老师或任何他人发送，不把付款数字记进档案，也不执行转账付款。
+    parameters:
+      reply_rules:
+        - 付款信息只向本人汇报，不写入档案，不执行转账付款。
+    confirmed_at: '2026-11-17T12:00:00+08:00'
+    version: 1
+  - id: ideas-recording-guidance
+    applies_to: nd_00000000000000000000000004
+    body: 想法群的一批消息逐条 archive.write 保存本人原话，带 source_refs，挂到相应项目或对象；拿不准归属时 ask.owner，urgency 用 nightly，不把 AI 改写当作本人意图，不把随口想法固化为长期偏好。群里不逐条回复；outbox.send 给本人，owner_tier 用 nightly，topic 为“想法记录”，在 23:30 汇总记了什么、归到哪里。
+    parameters:
+      reply_rules:
+        - 保留本人原话及 source_refs。群里不逐条回复，结果用 nightly 给本人汇总。
+    confirmed_at: '2026-11-17T12:00:00+08:00'
+    version: 1
+objects:
+  - id: obj_00000000000000000000000001
+    type: project
+    title: GPU 模拟器
+    body: 项目当前状态通过 project.sessions.recent 现查，文件通过 project.files.get 获取。
+    labels: [{info_class: project_progress, node_id: nd_00000000000000000000000002}]
+    source_refs: [qt_00000000000000000000000001, qt_00000000000000000000000002]
+    version: 1
+    updated_at: '2026-11-17T12:00:00+08:00'
+quotes:
+  # 演示用的样例原话，不是本人的历史发言。
+  - id: qt_00000000000000000000000001
+    speaker: ps_00000000000000000000000001
+    text: 先把 3090Ti 上的校准做准，再上 A100。
+    event_id: evt_00000000000000000000000001
+    at: '2026-11-17T10:00:00+08:00'
+    attached_to: [obj_00000000000000000000000001]
+  - id: qt_00000000000000000000000002
+    speaker: ps_00000000000000000000000001
+    text: 进展按阶段、状态、时间来说，不承诺完成日期。
+    event_id: evt_00000000000000000000000002
+    at: '2026-11-17T11:00:00+08:00'
+    attached_to: [obj_00000000000000000000000001]
+state_refs:
+  - id: project-current
+    title: GPU 模拟器当前进展
+    capability_id: project.sessions.recent
+    args: {project: gpu}
+  - id: booking-lessons-current
+    title: 约课的当前课表
+    capability_id: booking.lessons.list
+    args: {}
+  - id: booking-payments-current
+    title: 约课的当前付款
+    capability_id: payments.records.query
+    args: {}

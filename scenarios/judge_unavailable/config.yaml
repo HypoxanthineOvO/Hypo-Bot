@@ -1,0 +1,2 @@
+runtime: {delivery_timeout_s: 10}
+judges: {implementation: fake}

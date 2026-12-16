@@ -1,0 +1,15 @@
+# 保留唯一主任和 console:owner。经理通过 parent_id 关联主任，places 只引用已登记的会话。
+nodes:
+  - id: nd_demo_director
+    name: 主任
+    kind: director
+    scope: 接收本人的请求，协调需要跟进的事项。
+    places: ["console:owner", "sim_wechat:owner-direct"]
+    base_labels: [{info_class: unclassified}]
+  - id: nd_demo_topic
+    name: 项目协作组
+    kind: manager
+    parent_id: nd_demo_director
+    scope: 整理项目交付、客户待确认事项和日报要点，标注负责人及截止日期。
+    places: ["sim_wechat:demo-group"]
+    base_labels: [{info_class: unclassified}]

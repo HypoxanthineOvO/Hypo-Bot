@@ -1,0 +1,16 @@
+# 单独交给 adapters.readonly_real --config，无需在 Core 的 adapters 下登记。
+mail_archive_db_path: ~/.local/share/hypo-agent/mail_archive.db
+# 启用 Hypo-Mail HTTP 后，查询也会改走这个服务。按实际监听地址填写。
+# mail_origin: http://127.0.0.1:6195
+# mail_cache_dir: ~/.local/share/hypo-mail/attachments
+# mail_files_dir: /absolute/path/to/profile/data/files
+mail_send:
+  accounts: []
+  # 启用发信时替换上面的空列表，alias 对应 PassBridge 中的凭据。
+  # accounts:
+  #   - id: work
+  #     host: smtp.example.org
+  #     port: 465
+  #     tls: ssl
+  #     alias: mail-work
+  #     from_address: user@example.org

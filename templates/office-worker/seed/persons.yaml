@@ -1,0 +1,14 @@
+persons:
+  - id: p_demo_owner
+    name: 本人
+    is_owner: true
+    global_level: 4
+    accounts:
+      - {channel_id: console, account: console-owner}
+      - {channel_id: sim_wechat, account: owner-demo}
+  - id: p_demo_peer
+    name: 示例项目负责人
+    accounts: [{channel_id: sim_wechat, account: peer-demo}]
+    profile:
+      relationship: 项目负责人
+      followup_tier: boss

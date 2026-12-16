@@ -1,0 +1,37 @@
+[project]
+name = "hypo-agent"
+version = "0.1.0"
+description = "个人助手的可替换模块骨架"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115", "uvicorn>=0.30", "httpx[socks]>=0.27",
+  "pydantic>=2.9", "PyYAML>=6", "python-ulid>=3",
+  "croniter>=3", "watchfiles>=0.24", "mcp>=1.0,<2", "websockets>=15", "Pillow>=10",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+
+[project.scripts]
+hypo-bot = "hypo_agent.cli:main"
+hypo-agent = "hypo_agent.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["hypo_agent", "adapters", "scenarios"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"templates" = "hypo_agent/_resources/templates"
+"eval/l2" = "hypo_agent/_resources/eval/l2"
+"architecture/modules.yaml" = "hypo_agent/_resources/modules.yaml"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["hypo_agent", "adapters", "tests"]
+
+[tool.uv]
+package = true

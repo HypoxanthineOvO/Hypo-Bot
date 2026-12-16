@@ -1,0 +1,30 @@
+channels:
+  sim_wechat_owner:
+    places:
+      - {id: teacher-direct, kind: direct, title: 你和陈老师的私聊}
+    senders:
+      - {account: owner-wx, display_name: 你本人}
+      - {account: teacher-wx, display_name: 陈老师}
+  sim_wechat:
+    places:
+      - {id: owner-direct, kind: direct, title: 你和助手的私聊}
+    senders:
+      - {account: owner-wx, display_name: 你本人}
+      - {account: assistant-wx, display_name: 助手}
+  sim_qq:
+    places:
+      - {id: project-group, kind: group, title: GPU 项目群}
+      - {id: ideas-group, kind: group, title: 想法群}
+      - {id: owner-direct, kind: direct, title: 你和助手的私聊}
+    senders:
+      - {account: owner-qq, display_name: 你本人}
+      - {account: junior-qq, display_name: 学弟小王}
+      - {account: stranger-qq, display_name: 陌生群友}
+      - {account: visitor-qq, display_name: 小李}
+      - {account: assistant-qq, display_name: 助手}
+  sim_tg:
+    places:
+      - {id: owner-direct, kind: direct, title: 你和助手的私聊}
+    senders:
+      - {account: owner-tg, display_name: 你本人}
+      - {account: assistant-tg, display_name: 助手}

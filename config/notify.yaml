@@ -1,0 +1,8 @@
+# 这里的 sim_tg 是模拟渠道。个人模板默认通知控制台，真实 Telegram 需另行注册和启动。
+important: {channel_id: sim_wechat, place_id: owner-direct}
+nightly: {channel_id: sim_wechat, place_id: owner-direct}
+info:
+  channel_id: sim_tg
+  place_id: owner-direct
+  topics: {想法记录: ideas, 项目进展: projects}
+fallbacks: [{channel_id: sim_tg, place_id: owner-direct}]

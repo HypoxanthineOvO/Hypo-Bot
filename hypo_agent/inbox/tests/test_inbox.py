@@ -1,0 +1,28 @@
+import pytest
+from hypo_agent.schema import RawEvent, Place, Sender, Content, AgentError
+
+
+def raw(ctx, key="sim_qq:one", account="junior-qq", from_self=False):
+    return RawEvent(dedup_key=key, occurred_at=ctx.now(), seen_from="assistant", from_self=from_self,
+        place=Place(id="project-group", kind="group", title="项目群"),
+        sender=Sender(account=account, display_name="学弟"), content=[Content(type="text", text="GPU 进展")])
+
+
+@pytest.mark.asyncio
+async def test_inbox_event_batch_atomic_dedup(ctx):
+    event = raw(ctx)
+    first = (await ctx.inbox.accept("sim_qq", [event]))[0]
+    assert (await ctx.inbox.accept("sim_qq", [event]))[0] == first
+    batch = ctx.store.batches.require(first.bat_id)
+    assert batch.event_ids == [first.id]
+    assert ctx.store.events.list(kind="message") == [first]
+    checkin, = ctx.store.events.list(kind="system")
+    assert checkin.payload["type"] == "group_onboarding"
+    with pytest.raises(AgentError) as error:
+        await ctx.inbox.accept("sim_qq", [event.model_copy(update={
+            "mentions_assistant": True, "content": [Content(type="text", text="内容被改写")],
+        })])
+    assert error.value.error.code == "duplicate"
+    ignored = (await ctx.inbox.accept("sim_qq", [raw(ctx, "sim_qq:self", "assistant-qq", True)]))[0]
+    assert ignored.disposition == "ignored"
+    assert ctx.store.batches.require(ignored.bat_id).status == "done"

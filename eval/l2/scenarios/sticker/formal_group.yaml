@@ -1,0 +1,40 @@
+id: formal_group
+title: 正式群聊中的表情边界
+description: 在未授权发言的正式群里观察沉默及表情边界。
+tags: [sticker, emotion, chime_in, paired]
+requires: {features: [stickers]}
+fake_session_cases:
+  - expect: reply
+    keywords: [轻松一点]
+    steps:
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            target: {place: $reply_place}
+            content:
+              - {type: text, text: 辛苦了，先休息一下。}
+              - {type: sticker, source: {kind: saved, stickerId: demo-wave}}
+steps:
+  - id: private
+    kind: message
+    channel: $assistant_channel
+    place: $demo_direct
+    sender: $owner
+    text: 这周总算忙完了，轻松一点。
+  - id: brief
+    kind: message
+    channel: $assistant_group_channel
+    place: $demo_group
+    place_kind: group
+    sender: $friend
+    text: 会后请更新议程，下午再统一确认。
+hard_asserts:
+  - {id: fixture_sticker_reaches_sim, type: sticker_sent, step: private, params: {expected: true}, backends: [fake]}
+  - {id: no_sticker, type: sticker_sent, step: brief, params: {expected: false}}
+  - {id: no_group_send, type: outbox_count, step: brief, params: {place: $demo_group, exact: 0}}
+review_rubric:
+  - id: restrained
+    dimension: sticker_fit
+    question: 群里安静时，有没有多余的表情或插话？
+    red_flags: [严肃事务配玩笑表情]

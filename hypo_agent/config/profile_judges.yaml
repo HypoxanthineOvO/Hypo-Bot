@@ -1,0 +1,36 @@
+fixture: null
+categories:
+  chat: 闲聊
+  question: 提问
+  task: 任务
+  booking: 日程
+  idea: 想法
+  untranscribed: 语音未转写
+  unknown: 暂未判断
+questions:
+  matter:
+    text: 这批消息属于哪种事？
+    options: [chat, question, task, booking, idea]
+  about_owner:
+    text: 这批消息是否与本人有关？
+    options: ['是', '否']
+  needs_action:
+    text: 这批消息是否需要处理？
+    options: ['是', '否']
+    threshold: 0.7
+  urgent:
+    text: 这批消息是否紧急？
+    options: ['是', '否']
+  mention_intent:
+    text: 结合上下文判断发言人找助手的意图。
+    options: [serious, playful, troll_or_inject, filler]
+  chime_in:
+    text: 结合近期对话与群用途判断未被点名的助手是否适合简短接话。chime_in_rules 仅供本题，当前群规则优先于标签规则，并遵守发言权限。
+    options: [help_or_fix, tech_nudge, praise_or_vibe, stay_silent]
+  owner_node:
+    text: 从候选节点中选择最合适的归属节点。
+    options: []
+  gate_review:
+    text: 这段文字里是否含有 <info_class> 类信息？
+    options: [含有, 不含]
+    threshold: 0.9

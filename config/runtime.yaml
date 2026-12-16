@@ -1,0 +1,27 @@
+# 仓库分文件演示配置。个人配置包使用 hypo-bot.yaml 的 runtime，真实部署请更换演示令牌。
+# 使用 Pi 时参照 runtime.pi.example.yaml 配置 pi_cpa_models，使用 gpt-6.3-astra 前先确认提供方支持。
+backend: fake
+timezone: Asia/Shanghai
+prompts_dir: prompts
+# logging:
+#   directory: logs
+#   level: INFO
+#   max_bytes: 10485760
+#   backup_count: 5
+#   compress: true
+# acp_providers:
+#   - prefix: local-acp
+#     binary: /absolute/path/to/agent
+#     args: [--stdio]
+#     env: {}
+models: {director: fake, manager: fake, chat: fake}
+delivery_timeout_s: 60
+retries: 2
+retry_interval_s: 0.5
+test_hooks: false
+console_token: demo-console
+host: 127.0.0.1
+port: 18420
+fixtures_dir: fixtures
+seed_dir: fixtures/seed-demo
+modules_path: architecture/modules.yaml

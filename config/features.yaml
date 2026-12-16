@@ -1,0 +1,10 @@
+# 个人配置包可在 features 下逐项覆盖。开启群聊功能仍需核对各群发言权限。
+stickers: true
+chime_in: true
+peer_quota: true
+emotion_demo:
+  enabled: false
+  # 使用 channel_id:place_id。熟人群需同时列入 groups。
+  groups: []
+  familiar_groups: []
+  retort_hint: ""

@@ -1,0 +1,3 @@
+data:
+  lessons:
+    - {id: lesson-1, teacher: 陈老师, at: '2026-11-18T15:00:00+08:00', status: confirmed}

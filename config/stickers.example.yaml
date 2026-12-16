@@ -1,0 +1,19 @@
+# 个人配置包合入 stickers。启用自动收集前核对会话范围和图片保存权限。
+# 可选。复制为 Core 配置目录的 stickers.yaml。
+catalog_path: stickers/catalog.yaml  # 相对于 Core 的 --data-dir
+auto_send: true
+auto_collect: true
+cloud_saved_quota: 250  # 达到上限后只保留本地原件，不移除已有收藏
+cooldown_s: 120
+messages_per_sticker: 3
+send_threshold: 0.64
+expressive_threshold: 0.80
+# 用完整 place_key 或微信原始会话 ID，支持同一群的两个账号视角。
+circles:
+  team_group: []
+  classmates: []
+  family: []
+formal_places: []  # 老师私聊、教师群、正式助教群等
+decisions_endpoint: https://generativelanguage.googleapis.com/v1beta/decisions
+decisions_key_env: GEMINI_API_KEY
+decisions_timeout_s: 2.5

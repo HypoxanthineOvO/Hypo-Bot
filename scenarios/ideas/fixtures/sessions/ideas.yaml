@@ -1,0 +1,48 @@
+node: 想法
+cases:
+  - steps:
+      - type: tool_call
+        data:
+          name: archive.write
+          arguments:
+            kind: quote
+            data:
+              speaker: ps_00000000000000000000000001
+              text: $event_text_0
+              event_id: $event_id_0
+              attached_to: [obj_00000000000000000000000001]
+            source_refs: [$event_id_0]
+      - type: tool_call
+        data:
+          name: archive.write
+          arguments:
+            kind: quote
+            data:
+              speaker: ps_00000000000000000000000001
+              text: $event_text_1
+              event_id: $event_id_1
+              attached_to: [obj_00000000000000000000000001]
+            source_refs: [$event_id_1]
+      - type: tool_call
+        data:
+          name: archive.write
+          arguments:
+            kind: quote
+            data:
+              speaker: ps_00000000000000000000000001
+              text: $event_text_2
+              event_id: $event_id_2
+              attached_to: [obj_00000000000000000000000001]
+            source_refs: [$event_id_2]
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            kind: notify_owner
+            target: {owner_tier: nightly, topic: 想法记录}
+            content:
+              - type: text
+                text: 已记录三条 GPU 模拟器想法：画校准步骤、保存实验来源、写总结，均归到 GPU 模拟器项目。
+            source_refs: $event_ids
+      - type: text
+        data: {text: 三条原话已入档，留待晚间汇总，不在群里回复。}
