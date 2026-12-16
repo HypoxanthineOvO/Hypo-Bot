@@ -57,5 +57,5 @@ def test_timer_commitment_requires_registered_task(demo_config):
         prompts = load_prompts(directory)
         for name in ("work_rules", "director", "manager"):
             for phrase in ("当轮先调用 `task.open`", "due", "repeat_every_s", "repeat_until", "tsk_id",
-                           "严禁调用宿主内置 `schedule`", "worker.spawn"):
+                           "不要依赖临时计时器或宿主内置 `schedule`", "一律直接用 `worker.spawn` 派后台执行器处理"):
                 assert phrase in prompts[name]

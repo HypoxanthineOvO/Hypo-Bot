@@ -1,9 +1,9 @@
 """接口设计 3.3 的工具权限和给会话看的使用说明。"""
 
 ARCHIVE_IMAGE_GUIDANCE = (
-    "PNG、JPEG、GIF、WebP 小图（包括表情和视频封面）会直接显示。"
-    "若结果出现 image_not_loaded: true（附 local_path）或 [Resource offloaded to file://...]，画面尚未进入视觉上下文。"
-    "必须立即调用 read_file 读取对应路径，查看真实图像后再作答。"
+    "PNG、JPEG、GIF、WebP 图片（包括表情和视频封面）会直接进入视觉上下文。"
+    "仅当当前通道返回  image_not_loaded: true（附 local_path）或 [Resource offloaded to file://...] 落盘提示时，画面尚未进入视觉上下文，才需查看对应路径。"
+    "当前会话有本地读文件工具时直接读取，否则通过 worker.spawn 读取或如实说明无法加载。"
     "未看到实际画面前，严禁仅凭分辨率或其他元数据猜测内容或声称模糊看不清。"
 )
 

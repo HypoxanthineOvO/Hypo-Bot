@@ -8,9 +8,10 @@ from hypo_agent.schema import NodeCard
 @pytest.mark.parametrize("text", [FILE_RULES, TOOL_NOTES["archive.read"]], ids=["file-rules", "tool-note"])
 def test_image_guidance_requires_reading_offloaded_images_before_answering(text):
     for phrase in (
-        "archive.read(id=file_id)", "小图（包括表情和视频封面）会直接显示", "image_not_loaded: true", "local_path",
-        "[Resource offloaded to file://...]", "画面尚未进入视觉上下文", "必须立即调用 read_file 读取对应路径",
-        "查看真实图像后再作答", "严禁仅凭分辨率或其他元数据猜测内容或声称模糊看不清",
+        "archive.read(id=file_id)", "PNG、JPEG、GIF、WebP 图片（包括表情和视频封面）会直接进入视觉上下文", "image_not_loaded: true", "local_path",
+        "[Resource offloaded to file://...]", "画面尚未进入视觉上下文", "才需查看对应路径",
+        "有本地读文件工具时直接读取", "否则通过 worker.spawn 读取或如实说明无法加载",
+        "未看到实际画面前", "严禁仅凭分辨率或其他元数据猜测内容或声称模糊看不清",
     ):
         assert phrase in text
 
