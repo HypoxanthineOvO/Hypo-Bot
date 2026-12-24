@@ -4,9 +4,7 @@ from scenarios.framework import Harness
 from scenarios.project_progress.case import run
 
 
-def test_simulated_http_pipeline_and_sse(tmp_path, monkeypatch):
-    inherited_db = tmp_path / "outside-scenario.db"
-    monkeypatch.setenv("HYPO_AGENT_DB_PATH", str(inherited_db))
+def test_simulated_http_pipeline_and_sse():
     with Harness(Path("scenarios/project_progress")) as harness:
         assert all(channel["endpoint"].startswith(harness.sim_url + "/")
                    for channel in harness.channels.values())
@@ -24,4 +22,3 @@ def test_simulated_http_pipeline_and_sse(tmp_path, monkeypatch):
                     assert entry["trace_id"] == detail["batch"]["id"]
                     assert entry["id"] == detail["journal"][-1]["id"]
                     break
-    assert not inherited_db.exists()

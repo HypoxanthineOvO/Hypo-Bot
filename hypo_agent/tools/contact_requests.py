@@ -2,12 +2,12 @@
 from typing import Literal
 from urllib.parse import quote, urlencode
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, model_validator
+from pydantic import Field, StrictBool, ValidationError, model_validator
 
+from hypo_agent.shared.adapter_transport import AdapterFailure, AdapterReply, adapter_call, call
+from hypo_agent.shared.channels import attachment_adapter, wechat_channel
 from hypo_agent.shared.wechat_social import Privacy
-from hypo_agent.outbound.transport import AdapterFailure, call
 from hypo_agent.schema import AgentError, Capability, CapabilityCallResult, Model, Transport
-from .attachments import attachment_adapter
 
 LIST_ID = "wechat.contact_requests.list"
 ACCEPT_ID = "wechat.contact_requests.accept"
@@ -60,32 +60,9 @@ class AcceptArgs(Model):
     channel_id: str | None = Field(default=None, min_length=1, max_length=200)
 
 
-class AdapterReply(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
-
 def is_primary_director(node) -> bool:
     from hypo_agent.nodes import is_lane
     return node.kind == "director" and not is_lane(node)
-
-
-def wechat_channel(ctx, channel_id=None):
-    channels = [channel for channel in ctx.config.current.channels.channels
-                if channel.enabled and channel.kind == "real" and channel.seen_from == "assistant"
-                and attachment_adapter(channel, ctx) == "wechat"
-                and (channel_id is None or channel.id == channel_id)]
-    if len(channels) != 1:
-        raise AgentError("not_found" if not channels else "invalid_request",
-                         "没有可用的助手微信渠道" if not channels else "有多个助手微信渠道，请指定 channel_id")
-    return channels[0]
-
-
-async def adapter_call(ctx, channel, method, path, body=None, *, timeout_cap=None):
-    try:
-        reply = await call(ctx, channel, method, path, AdapterReply, body, timeout_cap=timeout_cap)
-    except AdapterFailure as exc:
-        raise AgentError(exc.error.code, exc.error.message, exc.error.retryable) from None
-    return reply.model_dump()
 
 
 async def run(ctx, node, delivery, capability_id, arguments):

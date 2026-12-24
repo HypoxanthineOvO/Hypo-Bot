@@ -306,6 +306,7 @@ def _wrap_ssh_argv(machine: Machine, remote_argv: list[str]) -> list[str]:
     return [
         "ssh",
         "-o", "BatchMode=yes",
+        "-o", "IdentitiesOnly=yes",
         "-o", "ConnectTimeout=8",
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
@@ -865,6 +866,7 @@ class PiWorkerDriver:
         "rate_limited": "Pi 模型服务限流（429）",
         "upstream_unavailable": "Pi 模型服务暂不可用（503）",
         "upstream_timeout": "Pi 模型服务请求超时",
+        "upstream_network": "Pi 模型服务网络连接中断",
         "upstream_auth": "Pi 模型服务鉴权失败",
         "model_unavailable": "Pi Host 未配置所选模型",
         "interrupted": "Pi 员工执行被中断",
@@ -875,6 +877,7 @@ class PiWorkerDriver:
         "rate_limited": r"\b429\b|rate.limit|限流",
         "upstream_unavailable": r"\b503\b|service unavailable|overloaded",
         "upstream_timeout": r"\b(?:408|504)\b|timeout|timed out|超时",
+        "upstream_network": r"(?:^|:\s*)eof\b|econnreset|econnrefused|etimedout|socket hang up|connection closed|broken pipe|网络中断",
         "upstream_auth": r"\b(?:401|403)\b|unauthorized|authentication|鉴权",
     }
 

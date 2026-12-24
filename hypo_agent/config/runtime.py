@@ -290,20 +290,3 @@ class Snapshot(Model):
     features: FeaturesConfig = Field(default_factory=FeaturesConfig)
     proactive: ProactiveConfig = Field(default_factory=ProactiveConfig)
     adapters: AdaptersConfig = Field(default_factory=AdaptersConfig)
-
-    @classmethod
-    def from_stored(cls, data):
-        # Historical snapshots are also loaded from SQLite during startup.
-        if not isinstance(data, dict):
-            return cls.model_validate(data)
-        data = dict(data)
-        for section, retired in (
-            ("gate", {"works_auto_allow", "storage_ops_delegates", "storage_ops_owner_user"}),
-            ("runtime", {"dsh_launch_socket", "dsh_slots", "dsh_max_steps_per_delivery",
-                         "dsh_narrow_chat_target", "dsh_resubmit_send_summary"}),
-        ):
-            if isinstance(data.get(section), dict):
-                data[section] = {key: value for key, value in data[section].items() if key not in retired}
-        if isinstance(data.get("runtime"), dict) and data["runtime"].get("backend") == "dsh":
-            data["runtime"]["backend"] = "fake"
-        return cls.model_validate(data)

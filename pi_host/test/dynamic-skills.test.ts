@@ -283,12 +283,12 @@ test("workers load private task copies on demand and the next worker sees new ve
   faux.setResponses([context => {
     assert.ok(!getCurrentTools(context.messages).some(tool => ["load_dynamic_skill", "draft_dynamic_skill", "read", "bash"].includes(tool.name)));
     const delivery = JSON.stringify(context.messages.findLast(message => message.role === "user"));
-    assert.match(delivery, /worker.spawn/);
-    assert.match(delivery, /Checks the status for static/);
-    assert.match(delivery, /Checks the status for v2/);
-    assert.doesNotMatch(delivery, /Private manual|references|skill_dir|use_count|SKILL.md|worker-drafts/);
+    assert.doesNotMatch(delivery, /worker\.spawn|Checks the status|Private manual|references|skill_dir|use_count|SKILL\.md|worker-drafts/);
     const prompt = JSON.stringify(context.messages.filter(message => message.role === "system"));
-    assert.doesNotMatch(prompt, /load_dynamic_skill|Checks the status/);
+    assert.match(prompt, /worker\.spawn/);
+    assert.match(prompt, /Checks the status for static/);
+    assert.match(prompt, /Checks the status for v2/);
+    assert.doesNotMatch(prompt, /load_dynamic_skill|Private manual|references|skill_dir|use_count|SKILL\.md|worker-drafts/);
     return fauxAssistantMessage("Node stayed isolated");
   }]);
   await request(node + "/deliveries", { body: { delivery: { id: "dlv_dynamic", node_id: "nd_director" } }, status: 202 });

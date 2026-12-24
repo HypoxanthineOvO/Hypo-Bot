@@ -622,3 +622,4 @@ async def test_directory_load_failure_backs_off_before_retrying():
     assert await directory.title("wechat", "room@chatroom") is None
     assert await directory.title("wechat", "room@chatroom") is None
     assert calls == 1
+

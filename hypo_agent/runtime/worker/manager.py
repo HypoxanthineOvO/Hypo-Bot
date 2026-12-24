@@ -1531,12 +1531,18 @@ class WorkerManager:
             ctx.log(task.trace_id, "G2", "task", "后台回告缺少原派送", outcome="blocked", refs={"tsk_id": task.id})
             return
         origin = ctx.store.deliveries.get(origin_dlv_id)
+        trace_id = origin.trace_id if subscriber and origin else task.trace_id
         origin_place = origin.reply_place if origin else None
-        if not origin_place:
-            batch = ctx.store.batches.get(task.trace_id)
-            origin_place = batch.place_key if batch else None
+        event_ids = [event.id for event in origin.events if event.id.startswith("evt_")] if origin else []
+        if not origin_place or not event_ids:
+            batch = ctx.store.batches.get(trace_id)
+            if batch:
+                origin_place = origin_place or batch.place_key
+                if not event_ids:
+                    event_ids = [key for key in batch.event_ids if key.startswith("evt_")]
         facts = {
             "type": "worker_report",
+            "origin_evt_ids": event_ids,
             "tsk_id": task.id,
             "task_report": report.model_dump(mode="json"),
             "report_rel_path": report_rel,
@@ -1559,7 +1565,7 @@ class WorkerManager:
         note = Delivery(
             id=(f"dlv_worker_{task.id}_" + hashlib.sha256(origin_dlv_id.encode()).hexdigest()[:12]
                 if subscriber else f"dlv_worker_{task.id}"),
-            trace_id=origin.trace_id if subscriber and origin else task.trace_id,
+            trace_id=trace_id,
             node_id=node_id,
             events=[],
             expect="note",

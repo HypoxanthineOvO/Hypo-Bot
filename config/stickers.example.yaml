@@ -17,3 +17,46 @@ formal_places: []  # 老师私聊、教师群、正式助教群等
 decisions_endpoint: https://generativelanguage.googleapis.com/v1beta/decisions
 decisions_key_env: GEMINI_API_KEY
 decisions_timeout_s: 2.5
+# 以下只调节频率和顺序，圈子成员、专属会话仍由 circles 和 exclusive_places 设置。
+# 明确列入 partner 的私聊同时加入 exclusive_places，以免使用全局表情。
+recent_window: 12
+policies:
+  places: {}  # 完整 place_key -> 覆盖项
+  dm: {}
+  group: {}
+  circles:
+    partner:
+      dm:
+        send_threshold: 0.36
+        expressive_threshold: 0.36
+        combo_threshold: 0.62
+        allow_before_text: true
+        max_stickers: 3
+        recent_window: 16
+        prompt_hint: 亲密闲聊时积极接梗，允许先图后字，有情绪递进或反差才连发。
+    friends:
+      dm: &casual_dm
+        send_threshold: 0.46
+        expressive_threshold: 0.58
+        allow_before_text: true
+        max_stickers: 2
+        prompt_hint: 轻松接话或回应梗图时积极配图。
+      group: &casual_group
+        send_threshold: 0.57
+        expressive_threshold: 0.72
+        allow_before_text: true
+        max_stickers: 2
+        prompt_hint: 闲聊通常一张，只有很贴切的强接梗才偶尔补第二张。
+    classmates:
+      dm: *casual_dm
+      group: *casual_group
+    vsp_lab:
+      group: *casual_group
+    family:
+      group:
+        send_threshold: 0.72
+        expressive_threshold: 0.9
+        allow_before_text: false
+        max_stickers: 1
+        prompt_hint: 温和克制，仅在很贴切时配一张。
+  peers: {}   # 确认本人的 peer_person_id 后可改为 {本人编号: *casual_dm}

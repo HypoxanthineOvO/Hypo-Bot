@@ -301,6 +301,7 @@ ALLOWED_LITERAL_SLICES = {
     "adapters/telegram/agenda/viewmodel.py:entries[:3]",
     "hypo_agent/proactive/x_radar.py:unseen[:200]",
     "hypo_agent/proactive/x_radar.py:out[:100]",
+    "hypo_agent/proactive/x_radar.py:(directed_items + public_items[:config.max_highlights])[:100]",
     "hypo_agent/proactive/x_radar.py:clean_topics(item.get('topics'))[:12]",
     "hypo_agent/proactive/x_radar.py:clean_topics([*posts[highlight.url].get('topics', []), *highlight.topics])[:12]",
     "hypo_agent/proactive/x_radar.py:occurred_at.strip()[:16]",

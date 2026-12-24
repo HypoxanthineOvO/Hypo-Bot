@@ -1,4 +1,3 @@
-import os
 import subprocess
 import sys
 import time
@@ -8,9 +7,7 @@ from .framework import ROOT
 def spawn(self, command, label):
     log = (self.root / f"{label}.log").open("w+")
     self.logs.append(log)
-    env = os.environ.copy()
-    env.pop("HYPO_AGENT_DB_PATH", None)
-    process = subprocess.Popen([sys.executable, "-m", *command], cwd=ROOT, env=env,
+    process = subprocess.Popen([sys.executable, "-m", *command], cwd=ROOT,
                                stdout=log, stderr=subprocess.STDOUT)
     self.processes.append(process)
     return process

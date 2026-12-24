@@ -598,7 +598,29 @@ def _clean_noon_title(value):
     return f"《{title}》" if title else ""
 
 
-def render_noon_digest(date, columns, *, ai_sources=None, at=None) -> tuple[str, str]:
+def render_noon_digest(date, columns, *, ai_sources=None, at=None, bundle=None) -> tuple[str, str]:
+    bundle = bundle or {}
+    warning = {
+        "pending": "合稿结果待确认",
+        "conflict": "合稿与已有草稿冲突",
+        "failed": "合稿失败",
+    }.get(bundle.get("status"))
+    order = (bundle.get("order") or []) if bundle.get("verified") and not warning else []
+    bullets = []
+    if warning:
+        error = _clean(bundle.get("error"))
+        detail = error or warning
+        if "人工核查" not in detail:
+            detail = detail.rstrip("。") + "，请人工核查微信草稿箱。"
+        bullets.append(detail)
+    elif order:
+        labels = " → ".join(_NOON_COLUMNS.get(key, key) for key in order)
+        bullets.append(f"合稿顺序（头条在前）：{labels}")
+        if reason := _clean(bundle.get("reason")):
+            bullets.append(f"排序理由：{reason}")
+    if bundle.get("missing"):
+        bullets.append("缺失栏目：" + "、".join(_NOON_COLUMNS.get(key, key) for key in bundle["missing"]))
+
     day = date.strftime("%m-%d") if isinstance(date, Date) else _clean(date)
     if isinstance(columns, Mapping) and any(
         isinstance(v, Mapping) and "status" in v for v in columns.values()
@@ -606,7 +628,7 @@ def render_noon_digest(date, columns, *, ai_sources=None, at=None) -> tuple[str,
         ordered = [k for k in ("ai", "ic", "robotics") if k in columns] + [
             k for k in columns if k not in _NOON_COLUMNS
         ]
-        bullets = []
+        ordered = [key for key in order if key in columns] + [key for key in ordered if key not in order]
         failed = False
         for key in ordered:
             entry = columns.get(key) or {}
@@ -616,23 +638,26 @@ def render_noon_digest(date, columns, *, ai_sources=None, at=None) -> tuple[str,
             else:
                 failed = True
                 reason = _clean(entry.get("reason") if isinstance(entry, Mapping) else entry) or "到截止时间仍未完成"
-                bullets.append(f"{label}：未产出（{reason}）")
+                if warning and reason == error:
+                    bullets.append(f"{label}：未产出")
+                else:
+                    bullets.append(f"{label}：未产出（{reason}）")
         suggestion = ""
         if isinstance(ai_sources, Mapping) and ai_sources.get("status") in {"degraded", "insufficient"}:
             status_zh = "降级" if ai_sources.get("status") == "degraded" else "不足"
             gaps = "；".join(filter(None, map(_clean, _rows(ai_sources.get("gaps")))))
             suggestion = f"AI 午报采集{status_zh}" + (f"：{gaps}" if gaps else "，请留意信源状态。")
-        elif failed:
+        elif failed and not warning:
             suggestion = "请查看未产出栏目并确认是否需要补发。"
         return render_card(f"午报 · {day}" if day else "午报", bullets or ["暂无新事项。"],
-                           suggestion=suggestion, source="午报汇总", alert=failed, at=at)
+                           suggestion=suggestion, source="午报汇总", alert=failed or bool(warning), at=at)
     if isinstance(columns, Mapping):
         columns = [{"label": key, "summary": "；".join(filter(None, map(_item, _rows(value))))}
                    for key, value in columns.items()]
-    bullets = list(filter(None, map(_item, _rows(columns)))) or ["暂无新事项。"]
+    bullets.extend(filter(None, map(_item, _rows(columns))))
     sources = "、".join(filter(None, map(_item, ai_sources.keys() if isinstance(ai_sources, Mapping)
                                         else _rows(ai_sources))))
-    return render_card(f"午间速览 · {day}" if day else "午间速览", bullets,
+    return render_card(f"午间速览 · {day}" if day else "午间速览", bullets or ["暂无新事项。"], alert=bool(warning),
                        source=f"午间汇总 · {sources}" if sources else "午间汇总", at=at)
 
 

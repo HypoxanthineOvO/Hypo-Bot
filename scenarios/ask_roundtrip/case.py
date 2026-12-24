@@ -5,7 +5,7 @@ PENDING = False
 
 
 def run(h):
-    batch = h.message(sender="visitor-qq", text="请把 GPU 项目文件给我")
+    batch = h.message(sender="visitor-qq", text="请把 GPU 项目文件给我", mentions=True)
     detail = waiting_for_answer(h, batch["batch"]["id"])
     ask = detail["asks"][0]
     request = next(s for s in detail["sends"] if s["status"] == "waiting_ask")
@@ -23,7 +23,7 @@ def run(h):
     assert note["reply_place"] == origin["reply_place"] and note["person"] == origin["person"]
     assert note["status"] == "finished"
     assert_chain(current["journal"], [("E1", "gate", "blocked"), ("E2", "ask", "ok"), ("A4", "send", "ok")])
-    second = h.message(sender="visitor-qq", text="再给我另一个 GPU 项目文件")
+    second = h.message(sender="visitor-qq", text="再给我另一个 GPU 项目文件", mentions=True)
     second = waiting_for_answer(h, second["batch"]["id"])
     assert not messages_for(h, second)
     h.post("/v1/debug/clock", {"advance_s": 120})

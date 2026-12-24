@@ -1,7 +1,7 @@
 node: 约课
 cases:
   - keywords: [周三, 约课]
-    expect: reply
+    expect: note
     steps:
       - type: tool_call
         data:

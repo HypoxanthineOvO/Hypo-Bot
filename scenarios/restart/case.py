@@ -6,7 +6,7 @@ PENDING = False
 
 def run(h):
     before = len(h.sim_get("sim_qq", "/v1/outbox")["messages"])
-    batch = h.message(text="GPU 模拟器现在进展如何")
+    batch = h.message(text="GPU 模拟器现在进展如何", mentions=True)
     bat_id = batch["batch"]["id"]
     def sending_trace():
         current = h.trace(bat_id)

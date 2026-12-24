@@ -1,4 +1,4 @@
-"""核心调用的接口；发送请求一律拒绝。"""
+"""核心调用的接口。"""
 import hmac
 from fastapi import APIRouter, Depends, Request, Query
 from pydantic import Field
@@ -6,8 +6,9 @@ from hypo_agent.inbox.attachments import AttachmentBatch
 from hypo_agent.schema import AdapterCapabilities, AdapterSend, AdapterSent, AgentError, Health, Model, SendStatus
 from .source import SourceError, path_id
 
-READ_ONLY = AdapterCapabilities(can_send=False, can_send_file=False, can_send_voice=False,
-                                read_only=True, supports_topics=False, reports_members=False)
+READ_ONLY = AdapterCapabilities(can_send_sticker=False, can_send=False, can_send_file=False, can_send_voice=False,
+                                read_only=True, supports_topics=False, reports_members=False,
+                                adapter_kind="qq", supports_refetch=True)
 
 
 class TargetRequest(Model):
@@ -68,18 +69,29 @@ def register(app, adapter, channel):
 
     router = APIRouter(prefix=f"/{channel.id}", dependencies=[Depends(auth)])
 
+    def sender():
+        if channel.seen_from != "assistant" or channel.id not in adapter.senders:
+            raise AgentError("forbidden", "QQ 渠道只收不发（read_only）")
+        return adapter.senders[channel.id]
+
     @router.post("/v1/send", response_model=AdapterSent)
     async def send(body: AdapterSend):
-        # 只收不发：不记录、不排队、不调用 Hypo-QQ。
-        raise AgentError("forbidden", "QQ 渠道只收不发（read_only），本版本没有发送实现")
+        result = await sender().run(body.snd_id, body)
+        return AdapterSent(channel_message_id=result.channel_message_id)
 
     @router.get("/v1/send/{snd_id}", response_model=SendStatus)
     async def status(snd_id: str):
-        return SendStatus(state="not_seen")
+        if channel.id not in adapter.senders:
+            return SendStatus(state="not_seen")
+        return await sender().run(snd_id)
+
+    @router.post("/v1/recall/{snd_id}")
+    async def recall(snd_id: str):
+        return await sender().recall(snd_id)
 
     @router.get("/v1/capabilities", response_model=AdapterCapabilities)
     async def capabilities():
-        return READ_ONLY
+        return sender().capabilities() if channel.id in adapter.senders else READ_ONLY
 
     @router.get("/v1/qq/attachments", response_model=AttachmentBatch)
     async def attachments(message_id: str, account: str | None = None):

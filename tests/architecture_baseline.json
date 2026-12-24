@@ -17,12 +17,6 @@
     "hypo_agent/tools/dispatch.py -> hypo_agent.stickers.catalog",
     "hypo_agent/tools/dispatch.py -> hypo_agent.stickers.tools"
   ],
-  "no_core_to_adapters": [
-    "hypo_agent/stack_config.py -> adapters.kit.profile",
-    "hypo_agent/stack_config.py -> adapters.qq.config",
-    "hypo_agent/stack_config.py -> adapters.qqbot.config",
-    "hypo_agent/stack_config.py -> adapters.wechat.config"
-  ],
   "no_package_cycles": [
     "hypo_agent/comms/memory.py -> hypo_agent.core.labels",
     "hypo_agent/comms/memory.py -> hypo_agent.core.owner_state",
@@ -100,7 +94,6 @@
     "hypo_agent/runtime/worker/manager.py -> hypo_agent.tools.standing_grants",
     "hypo_agent/seed/admin.py -> hypo_agent.core.auth",
     "hypo_agent/stickers/__init__.py -> hypo_agent.gate.secrets",
-    "hypo_agent/stickers/tools.py -> hypo_agent.outbound.transport",
     "hypo_agent/stickers/tools.py -> hypo_agent.runtime.context_inject",
     "hypo_agent/switchboard/commentary.py -> hypo_agent.gate.secrets",
     "hypo_agent/switchboard/commentary.py -> hypo_agent.runtime.commentary_hook",
@@ -117,9 +110,8 @@
     "hypo_agent/switchboard/tagging.py -> hypo_agent.judge.inputs",
     "hypo_agent/tools/attachments.py -> hypo_agent.core.conversation",
     "hypo_agent/tools/attachments.py -> hypo_agent.core.labels",
+    "hypo_agent/tools/attachments.py -> hypo_agent.inbox.attachments",
     "hypo_agent/tools/attachments.py -> hypo_agent.inbox.media",
-    "hypo_agent/tools/attachments.py -> hypo_agent.outbound.transport",
-    "hypo_agent/tools/contact_requests.py -> hypo_agent.outbound.transport",
     "hypo_agent/tools/conversation.py -> hypo_agent.core.conversation",
     "hypo_agent/tools/dispatch.py -> hypo_agent.gate.peer_quota",
     "hypo_agent/tools/dispatch.py -> hypo_agent.gate.policy",
@@ -129,7 +121,6 @@
     "hypo_agent/tools/dispatch.py -> hypo_agent.stickers.catalog",
     "hypo_agent/tools/dispatch.py -> hypo_agent.stickers.tools",
     "hypo_agent/tools/dispatch.py -> hypo_agent.switchboard.commentary",
-    "hypo_agent/tools/file_preview.py -> hypo_agent.inbox.media",
     "hypo_agent/tools/proposal_hook.py -> hypo_agent.gate.asks",
     "hypo_agent/tools/proposals.py -> hypo_agent.gate.asks",
     "hypo_agent/tools/proposals.py -> hypo_agent.inbox.group_onboarding",

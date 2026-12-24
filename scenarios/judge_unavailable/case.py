@@ -25,9 +25,10 @@ def run(h):
     unjudged = h.done(priority_id)
     priority_tags = unjudged["batch"]["tags"]
     assert priority_tags["matter"]["category"] == "unknown"
-    assert priority_tags["route"]["action"] == "direct"
-    assert "未经判断" in priority_tags["route"]["reason"]
+    assert priority_tags["route"]["action"] == "director"
+    assert "暂未核实" in priority_tags["route"]["reason"]
     assert unjudged["deliveries"] and unjudged["deliveries"][0]["status"] == "finished"
+    assert unjudged["deliveries"][0]["expect"] == "task"
     assert not any(s["id"].startswith("snd_ack_") for s in unjudged["sends"])
     priority_judgements = [j["id"] for j in unjudged["journal"] if j["module"] in ("B2", "B3")]
     reply = h.post("/v1/console/say", {"text": "帮我记录：本人交代不要等判断器"})

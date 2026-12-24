@@ -107,7 +107,25 @@ class XRadarGroupRoute(ProactiveModel):
     chat_place_keys: list[str] = Field(default_factory=list)
 
 
+class AgentReachSource(ProactiveModel):
+    channel: str = Field(pattern=r"^[a-z][a-z0-9_-]*$")
+    action: Literal["search", "hot"] = "search"
+    query: str = ""
+    limit: int = Field(default=10, ge=1, le=50)
+    name: str = ""
+    topics: list[str] = Field(default_factory=list)
+    target_routes: list[str] = Field(default_factory=list)
+    max_age_hours: float | None = Field(default=None, gt=0, le=2160)
+
+    @model_validator(mode="after")
+    def check_query(self):
+        if self.action == "search" and (not self.query.strip() or self.query.strip().startswith("-")):
+            raise ValueError("agent-reach search requires a non-option query")
+        return self
+
+
 class RssFeedConfig(ProactiveModel):
+    target_routes: list[str] = Field(default_factory=list)
     url: str
     name: str = ""
     topics: list[str] = Field(default_factory=list)
@@ -149,6 +167,7 @@ class MPRadarConfig(ProactiveModel):
     max_body_per_run: int = Field(default=1, ge=0)
     tg_topic: str = Field(default="content", min_length=1)
     owner_only: bool = True
+    feed_into_group_radar: bool = False
     state_db_path: str = DEFAULT_PROACTIVE_STATE_DB_PATH
 
     @field_validator("cron")
@@ -166,6 +185,8 @@ class XRadarConfig(ProactiveModel):
     cdp_url: str = "http://127.0.0.1:9225"
     cdp_timeout_s: float = Field(default=20.0, gt=0, le=120)
     target_urls: list[str] = Field(default_factory=list)
+    agent_reach_sources: list[AgentReachSource] = Field(default_factory=list)
+    agent_reach_bin: str = "agent-reach"
     rss_feeds: list[RssFeedConfig] = Field(default_factory=list)
     feed_timeout_s: float = Field(default=15.0, gt=0, le=60)
     feed_proxy_url: str | None = Field(default=None, repr=False)
@@ -191,7 +212,7 @@ class XRadarConfig(ProactiveModel):
     drip_max_gap_minutes: int = Field(default=90, ge=1, le=1440)
     drip_quiet_start_hour: int | None = Field(default=23, ge=0, le=23)
     drip_quiet_end_hour: int | None = Field(default=9, ge=0, le=23)
-    drip_expire_hours: float = Field(default=14.0, gt=0, le=72.0)
+    drip_expire_hours: float = Field(default=24.0, gt=0, le=72.0)
     drip_max_pending_per_group: int = Field(default=3, ge=1, le=30)
     decisions_prefilter: bool = False
     decisions_endpoint: str = "https://api.openai.com/v1/decisions"
@@ -228,7 +249,10 @@ class FamilyCareConfig(ProactiveModel):
     target_place: str = ""
     owner_place_key: str = ""
     city: str = ""
+    member_cities: dict[str, str] = Field(default_factory=dict)
+    member_names: dict[str, str] = Field(default_factory=dict)  # account or person ID -> family name
     weather_url: str = ""
+    weather_command: str = ""  # e.g. hypo-map (weather CITY --all)
     owner_mention_name: str = ""
     lookback_hours: int = Field(default=36, ge=1, le=168)
     daily_cap: int = Field(default=2, ge=1, le=10)
@@ -312,6 +336,8 @@ def _legacy_idle_defaults():
 
 class IdleSchedulerConfig(ProactiveModel):
     enabled: bool = False
+    director_owned: bool = False
+    director_cooldown_minutes: int = Field(default=120, ge=0)
     cron: str = "20 */2 * * *"
     works_origin: str = DEFAULT_WORKS_ORIGIN
     works_timeout_s: float = Field(default=5.0, gt=0, le=60)

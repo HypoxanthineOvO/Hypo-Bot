@@ -5,7 +5,7 @@ from . import create_app
 
 
 def main():
-    parser = argparse.ArgumentParser(description="启动 Hypo-QQ QQ 适配器（只收不发）")
+    parser = argparse.ArgumentParser(description="启动 Hypo-QQ QQ 适配器")
     parser.add_argument("--config-dir", default="config", help="含 channels.yaml 的目录")
     parser.add_argument("--qq-config", default="config/qq.yaml")
     parser.add_argument("--data-dir", default="data/qq")
@@ -18,7 +18,7 @@ def main():
     if args.reset_cursor:
         adapter = app.state.adapter
         adapter.reset_cursor()
-        asyncio.run(adapter.source.aclose())
+        asyncio.run(adapter.aclose())
         adapter.store.close()
         print("读取位置已清除")
         return

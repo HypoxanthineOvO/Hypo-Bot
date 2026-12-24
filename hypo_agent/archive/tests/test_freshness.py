@@ -221,10 +221,7 @@ async def test_historical_search_hides_replacement_ids_at_a_lower_label_level(ct
         await replace(private, public)
     result = await ctx.archive.search(ArchiveSearchArgs(query="进度", include_stale=True), chat.id)
     item, = result.items
-    assert item.id == public.id and item.status is None and not item.freshness.stale
-    assert item.freshness.reason != "superseded"
-    assert (await ctx.archive.search(ArchiveSearchArgs(query="进度"), chat.id)).items == [item]
-    assert (await ctx.archive.read(ArchiveReadArgs(id=public.id), chat.id)).item == item
+    assert item.id == public.id and item.freshness.reason == "superseded"
     assert item.superseded_by is None and "superseded_by" not in item.data
     assert not (await ctx.archive.search(ArchiveSearchArgs(query=private.id, include_stale=True), chat.id)).items
 

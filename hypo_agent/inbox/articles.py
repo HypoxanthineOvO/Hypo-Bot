@@ -35,14 +35,17 @@ class ArticleCapture:
         task.add_done_callback(discard)
 
     async def capture(self, channel, url, pending):
+        from hypo_agent.shared.channels import attachment_adapter
+        from hypo_agent.shared.wechat_article import fetch_wechat_article
+
         for event in pending:
             try:
-                if self.ctx.tools.wechat.attachment_adapter(channel, self.ctx) != "wechat":
+                if attachment_adapter(channel, self.ctx) != "wechat":
                     return
                 mid = event.reply_to if event.passive_system else event.dedup_key.partition(":")[2]
                 data = None
                 if not self.ctx.store.objects.get(articles.identifier(url)):
-                    result = await self.ctx.tools.wechat.article(self.ctx, channel, mid, None, event.place.id, [])
+                    result = await fetch_wechat_article(self.ctx, channel, mid, None, event.place.id, [])
                     data = result.data
                     if not data["markdown"].strip():
                         log.debug("公众号正文为空 evt=%s", event.id)

@@ -5,21 +5,31 @@
 - GET /v1/events?after&limit -> {items, nextCursor, hasMore}；游标越界 410 {code: "gap", details}
 - GET /v1/accounts/{id}/conversations|contacts|conversations/{cid}/members -> {items, nextCursor}
 本地读取器的会话 id 以 group: 或 c2c: 开头，名录中的 kind 供未知前缀回退。
-写接口（send-tasks、ack、webhooks）也挂上，只为记录“有没有被调用”。
+发送端独立鉴权，创建任务返回 202，轮询返回任务本身。
 """
+import asyncio
 import re
 import socket
 import threading
 import time
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 TOKEN = "fake-read-token-0123456789"
+SEND_TOKEN = "fixture-small-send"
 
 
 class FakeState:
     def __init__(self):
+        self.accounts = {}
+        self.accounts_unavailable = False
+        self.tasks = {}
+        self.keys = {}
+        self.outcomes = []
+        self.recalls = []
+        self.create_delay = 0
+        self.create_errors = {}
         self.events = []
         self.requests = []          # (method, path, query)
         self.states = {"qq-local": {"state": "live", "tunnel": {"state": "connected"}},
@@ -79,13 +89,20 @@ def make_app(state: FakeState):
     @app.middleware("http")
     async def record(request: Request, call_next):
         state.requests.append((request.method, request.url.path, str(request.url.query)))
-        if request.headers.get("authorization") != f"Bearer {TOKEN}":
+        write = "/send-tasks" in request.url.path or request.url.path.endswith("/recall")
+        if request.headers.get("authorization") != f"Bearer {SEND_TOKEN if write else TOKEN}":
             return error(401, "unauthorized", "Token 无效")
         return await call_next(request)
 
     @app.get("/v1/health")
     async def health():
         return {"status": "ok", "accounts": state.states}
+
+    @app.get("/v1/accounts")
+    async def accounts():
+        if state.accounts_unavailable:
+            return error(503, "unavailable", "账号状态暂不可用")
+        return {"items": [dict(id=key, **value) for key, value in state.accounts.items()]}
 
     @app.get("/v1/events")
     async def events(after: str = "0", limit: int = 100):
@@ -131,10 +148,45 @@ def make_app(state: FakeState):
     async def resolve(account: str):
         return {"status": "not_found", "targetId": None, "candidates": []}
 
-    # 写接口桩：适配器永远不该调用到这里。
     @app.post("/v1/accounts/{account}/send-tasks", status_code=202)
-    async def send(account: str):
-        return {"id": "task", "state": "queued"}
+    async def send(account: str, request: Request, key: str = Header(alias="Idempotency-Key")):
+        body = await request.json()
+        if account != "qq-small":
+            return error(403, "scope_denied", "账号不匹配")
+        if body.keys() - {"targetId", "kind", "text", "mentions", "quote", "path", "filename", "mediaType",
+                         "title", "url", "description", "savedStickerId", "summary", "parentFolderId"}:
+            return error(422, "invalid_request", "未登记的发送字段")
+        if key in state.create_errors:
+            status, code = state.create_errors[key]
+            return error(status, code, "发送任务被拒绝")
+        if key not in state.keys:
+            tid = str(len(state.tasks) + 1)
+            state.keys[key] = tid
+            state.tasks[tid] = dict(id=tid, accountId=account, targetId=body["targetId"], kind=body["kind"],
+                                    state="queued", payload=body, adapterReceipt=None, failure=None,
+                                    createdAt="2026-12-17T00:00:00Z", updatedAt="2026-12-17T00:00:00Z")
+        task = state.tasks[state.keys[key]]
+        if task["payload"] != body:
+            return error(409, "idempotency_conflict", "同一发送编号的内容不一致")
+        await asyncio.sleep(state.create_delay)
+        return task
+
+    @app.get("/v1/send-tasks/{tid}")
+    async def poll(tid: str):
+        task = state.tasks[tid]
+        task["state"] = state.outcomes.pop(0) if state.outcomes else "accepted"
+        if task["state"] == "accepted":
+            target = task["targetId"].replace("c2c:", "friend:")
+            mid = None if task["kind"] == "file" else f"milky:{target}:{tid}"
+            task["adapterReceipt"] = {"state": "accepted", "status": "accepted", "upstreamMessageId": mid}
+        return task
+
+    @app.post("/v1/accounts/{account}/messages/{mid}/recall")
+    async def recall(account: str, mid: str):
+        if account != "qq-small" or not re.fullmatch(r"milky:(group|friend):[0-9]+:[0-9]+", mid):
+            return error(422, "invalid_request", "撤回目标错误")
+        state.recalls.append(mid)
+        return {"ok": True}
 
     @app.post("/v1/consumers/{consumer}/ack")
     async def ack(consumer: str):

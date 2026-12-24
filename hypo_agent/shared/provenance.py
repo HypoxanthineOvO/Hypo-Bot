@@ -103,7 +103,7 @@ def _delivery_provenance(ctx, delivery, *, allow_group_reply_place: bool = False
 
 def _is_external_system_event(event):
     event_type = (event.payload or {}).get("type")
-    return (event_type in ("group_onboarding", "comms_agent_ask", "wechat_friend_request")
+    return (event_type in ("group_onboarding", "comms_agent_ask", "contact.request", "wechat_friend_request")
             or event.dedup_key.startswith(("group_onboarded:", "comms_agent:")))
 
 

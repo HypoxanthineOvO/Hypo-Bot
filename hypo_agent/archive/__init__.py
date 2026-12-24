@@ -55,11 +55,10 @@ class Archive:
                 return link
             return None
 
-        following = visible_link(following)
         return ArchiveItem(id=obj.id, kind=kind, data=obj.model_dump(mode="json", exclude={"superseded_by"}),
             labels=labels_for(self.ctx, kind, obj), source_refs=source_refs(kind, obj),
             status="superseded" if following else None, supersedes=visible_link(previous),
-            superseded_by=following, freshness=self.freshness(kind, obj, now, superseded=bool(following)))
+            superseded_by=visible_link(following), freshness=self.freshness(kind, obj, now, superseded=bool(following)))
 
     async def search(self, args, node_id, *, allow_item=None, delivery=None):
         now = self.ctx.now()

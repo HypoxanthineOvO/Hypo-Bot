@@ -213,8 +213,19 @@ def compatible_senders(ctx, left, right, *, require_verified=True):
     # QQ OpenIDs and reader UIDs belong to different namespaces, even for namesakes.
     if first and second:
         return first.is_owner or first.confirmed_by_owner
-    return bool(left.place.id == right.place.id and left.place.id.endswith("@chatroom")
-                and left.sender.account and left.sender.account == right.sender.account)
+    # Prefer same platform + same group kind + matching native sender account; keep @chatroom fallback for legacy data.
+    same_group = (
+        left.place and right.place and left.place.kind == right.place.kind == "group"
+        and left.place.id == right.place.id
+    )
+    if same_group and left.sender.account and left.sender.account == right.sender.account:
+        left_ch = next((c for c in ctx.config.current.channels.channels if c.id == left.channel_id), None)
+        right_ch = next((c for c in ctx.config.current.channels.channels if c.id == right.channel_id), None)
+        if left_ch and right_ch and left_ch.platform and left_ch.platform == right_ch.platform:
+            return True
+        if left.place.id.endswith("@chatroom"):
+            return True
+    return False
 
 
 def _history_text(row):
@@ -305,12 +316,14 @@ def _later_messages(ctx, question, places):
     return (Event.model_validate_json(row[0]) for row in rows)
 
 
-def _quotes(reply, question, *, paired=False):
+def _quotes(reply, question, *, paired=False, same_platform=False):
     same_view = event_place(reply) == event_place(question)
-    same_wechat_group = (paired and reply.place.id == question.place.id
-                         and reply.place.id.endswith("@chatroom"))
+    same_group_id = (
+        paired and reply.place and question.place and reply.place.id == question.place.id
+        and (same_platform or reply.place.id.endswith("@chatroom"))
+    )
     return bool(reply.reply_to and (reply.reply_to == question.id or (
-        (same_view or same_wechat_group) and message_id_matches(question.dedup_key, reply.reply_to))))
+        (same_view or same_group_id) and message_id_matches(question.dedup_key, reply.reply_to))))
 
 
 def _same_speaker(ctx, left, right):
@@ -350,19 +363,27 @@ def first_owner_reply(ctx, question_id, any_reply, related_ids=()):
     other_questions = {event.id for event in questions} | set(related_ids)
     implicit = None
     unambiguous = True
+    channels_by_id = {c.id: c for c in ctx.config.current.channels.channels}
+
+    def _same_platform(left, right):
+        lc, rc = channels_by_id.get(left.channel_id), channels_by_id.get(right.channel_id)
+        return bool(lc and rc and lc.platform and lc.platform == rc.platform)
+
     for event in _later_messages(ctx, question, [place, paired] if paired else [place]):
         if event.id in other_questions:
             continue
         if not _owner_message(ctx, event):
             if question.place.kind == "group" and (event.reply_to or event.mentions_owner
                     or any(mark in text_of((event,)) for mark in ("?", "？"))):
-                unambiguous = unambiguous and any(_same_speaker(ctx, event, q) and _quotes(event, q)
-                                                  for q in questions)
+                unambiguous = unambiguous and any(
+                    _same_speaker(ctx, event, q) and _quotes(event, q, paired=bool(paired), same_platform=_same_platform(event, q))
+                    for q in questions
+                )
             continue
         if not any_reply and not any(c.type == "text" and _written_text(c.text) for c in event.content):
             continue
         if event.reply_to:
-            if any(_quotes(event, q, paired=bool(paired)) for q in questions):
+            if any(_quotes(event, q, paired=bool(paired), same_platform=_same_platform(event, q)) for q in questions):
                 return event
         elif (not quote_required and unambiguous and implicit is None
               and (question.place.kind != "group" or (

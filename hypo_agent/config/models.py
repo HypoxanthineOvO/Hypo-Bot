@@ -20,6 +20,9 @@ class Channel(Model):
     paired_with: ChannelID | None = None
     assistant_aliases: list[str] = Field(default_factory=list)
     supports_stickers: bool | None = None
+    platform: str | None = None
+    role: Literal["observer", "actor", "hybrid"] | None = None
+    adapter_kind: str | None = None
 
 
 class ChannelsConfig(Model):
@@ -48,6 +51,7 @@ class ChannelsConfig(Model):
 
 
 class TranscribeConfig(Model):
+    mode: Literal["http", "native", "disabled"] = "http"
     endpoint: str | None = None
     retries: int = Field(default=2, ge=0)
 
@@ -257,8 +261,26 @@ class StandInConfig(Model):
     schedule_cache_ttl_s: int = Field(default=300, gt=0)
 
 
+class ChannelFailoverRule(Model):
+    name: str = Field(min_length=1, max_length=64)
+    primary_channel: ChannelID
+    secondary_channel: ChannelID
+    shared_places: list[str] = Field(default_factory=list)
+    probe_interval_s: float = Field(default=30.0, ge=0)
+    unhealthy_after_s: float = Field(default=60.0, ge=0)
+    recover_after_s: float = Field(default=30.0, ge=0)
+    notify_owner: bool = True
+
+    @model_validator(mode="after")
+    def distinct_channels(self):
+        if self.primary_channel == self.secondary_channel:
+            raise ValueError("channel_failover 的 primary_channel 与 secondary_channel 不能相同")
+        return self
+
+
 class RoutingConfig(Model):
     stand_in: StandInConfig = Field(default_factory=StandInConfig)
+    channel_failover: list[ChannelFailoverRule] = Field(default_factory=list)
     direct_threshold: float = Field(default=.8, ge=0, le=1)
     needs_action_threshold: float = Field(default=.7, ge=0, le=1)
     about_owner_threshold: float = Field(default=.7, ge=0, le=1)
@@ -281,6 +303,13 @@ class RoutingConfig(Model):
     backfill: BackfillConfig = Field(default_factory=BackfillConfig)
     followup: FollowUpConfig = Field(default_factory=FollowUpConfig)
     knowledge: KnowledgeConfig = Field(default_factory=KnowledgeConfig)
+
+    @model_validator(mode="after")
+    def unique_failover_names(self):
+        names = [rule.name for rule in self.channel_failover]
+        if len(names) != len(set(names)):
+            raise ValueError("routing.channel_failover.name 不能重复")
+        return self
 
 
 class WorkerDelegateRule(Model):

@@ -53,6 +53,7 @@ async def queue_group_checkins(inbox, events):
     ctx = inbox.ctx
     for event in reversed(events):
         if (event.kind != "message" or event.seen_from != "assistant" or event.from_self
+                or event.passive_system
                 or not event.place or event.place.kind != "group"):
             continue
         key = f"{event.channel_id}:{event.place.id}"

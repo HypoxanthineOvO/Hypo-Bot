@@ -94,6 +94,10 @@ class FileRef(Model):
     size: int = Field(ge=0)
     labels: list[Label] = Field(default_factory=list)
     origin: str
+    original_width: int | None = None
+    original_height: int | None = None
+    preview_only: bool = False
+    asset_id: str | None = None
 
 
 class DigestItem(Model):

@@ -5,17 +5,17 @@ profile_overrides:
   features:
     emotion_demo:
       enabled: true
-      groups: ['sim_wechat:l2-group']
-      familiar_groups: ['sim_wechat:l2-group']
+      groups: ['$assistant_channel:l2-group']
+      familiar_groups: ['$assistant_channel:l2-group']
       retort_hint: 这梗先存档吧。
 seed_patch:
   persons:
     - id: p_l2_classmate
       name: 示例同学
       confirmed_by_owner: true
-      accounts: [{channel_id: sim_wechat, account: l2-peer}]
+      accounts: [{channel_id: $assistant_channel, account: l2-peer}]
   places:
-    - {place_key: 'sim_wechat:l2-group', title: 同学群, kind: group, speak_policy: authorized, audience_level: 4}
+    - {place_key: '$assistant_channel:l2-group', title: 同学群, kind: group, speak_policy: authorized, audience_level: 4}
 fake_session_cases:
   - expect: reply
     keywords: [再学一声狗叫]

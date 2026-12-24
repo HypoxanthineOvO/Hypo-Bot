@@ -294,7 +294,6 @@ FAILURE_NOTE_MESSAGE = (
     "这条消息原本由其他部门处理，没处理完。先用 context.messages 看原消息后来有没有人回："
     "本人已经回了或不需要补，就以不需要动作收尾，不用告诉本人；需要补就直接替他回原对话，"
     "或者用一句人话告诉本人哪位在哪儿问了什么。")
-OWNER_FAILURE_TEXT = "刚才有条消息我没处理完，可能漏回了，方便的话再说一次。"
 
 
 def _origin_events(ctx, delivery):
@@ -307,19 +306,31 @@ def _origin_events(ctx, delivery):
     return []
 
 
-def owner_failure_text(ctx, delivery):
-    """Tell the owner which message was dropped: who sent it, in which conversation, and what it said."""
+def _origin_worker_report(ctx, delivery):
+    seen = set()
+    while delivery is not None and delivery.id not in seen:
+        seen.add(delivery.id)
+        facts = delivery.facts or {}
+        if facts.get("type") == "worker_report":
+            return facts
+        delivery = ctx.store.deliveries.get(delivery.origin_dlv_id) if delivery.origin_dlv_id else None
+    return None
+
+
+def owner_failure_text(ctx, delivery) -> str | None:
+    """Tell the owner which message or worker report was dropped, or None for internal events."""
     from hypo_agent.shared.events import text_of
 
-    events = [event for event in _origin_events(ctx, delivery) if event.kind == "message" and not event.from_self]
-    if not events:
-        report = ((delivery.facts or {}).get("task_report") or {}) if (delivery.facts or {}).get("type") == "worker_report" else {}
-        task = ctx.store.tasks.get((delivery.facts or {}).get("tsk_id") or "") if report else None
+    if facts := _origin_worker_report(ctx, delivery):
+        report = facts.get("task_report") or {}
+        task = ctx.store.tasks.get(facts.get("tsk_id") or "")
         if task:
             summary = " ".join(str(report.get("summary") or "").split())
             return (f"后台任务「{task.title}」的结果我没转告完" + (f"：{summary}" if summary else "") + "。"
                     "需要的话我可以再整理一次。")
-        return OWNER_FAILURE_TEXT
+    events = [event for event in _origin_events(ctx, delivery) if event.kind == "message" and not event.from_self]
+    if not events:
+        return None
     last = events[-1]
     who = ctx.switchboard.speaker_display(last) or "有人"
     place = last.place.title if last.place and last.place.kind == "group" and last.place.title else ""
@@ -371,8 +382,10 @@ def _handled_delivery(ctx, delivery):
 
 
 async def _notify(self, delivery):
-    if (delivery.facts or {}).get("type") == "followup_due":
-        # 失败已随派送落库，由计时器消费，避免另发通用失败通知。
+    if (delivery.facts or {}).get("type") == "followup_due" or any(
+            event.kind == "timer" and (event.payload or {}).get("type") == "idle_window"
+            for event in _origin_events(self.ctx, delivery)):
+        # 内部定时任务失败已随派送落库，不向本人发送漏回消息的通知。
         return
     if reply := self.ctx.inbox.owner_reply_for_delivery(delivery):
         self.ctx.inbox.log_owner_already_replied(delivery.trace_id, reply, dlv_id=delivery.id)
@@ -383,7 +396,22 @@ async def _notify(self, delivery):
         return
     if _handled_delivery(self.ctx, delivery):
         return
+    text = owner_failure_text(self.ctx, delivery)
+    if not text:
+        origin_events = _origin_events(self.ctx, delivery)
+        self.ctx.log(
+            delivery.trace_id, "D4", "error", "内部事件派送失败，跳过发送漏回提醒",
+            outcome="skipped",
+            refs={"dlv_id": delivery.id, "node_id": delivery.node_id},
+            detail={
+                "reason": "no_owner_failure_text",
+                "fact_type": (delivery.facts or {}).get("type"),
+                "event_types": [t for event in origin_events if (t := (event.payload or {}).get("type"))],
+                "event_kinds": [event.kind for event in origin_events],
+            },
+        )
+        return
     # 主任自己的派送失败时没人兜底，用一句人话告诉本人。
     notify = getattr(self.ctx.gate, "notify_owner", None)
     if notify:
-        await notify("info", owner_failure_text(self.ctx, delivery), trace_id=delivery.trace_id)
+        await notify("info", text, trace_id=delivery.trace_id)

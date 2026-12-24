@@ -186,7 +186,7 @@ async def test_notify_owner_retries_primary_transient_unavailable_once_before_fa
         assert ctx.store.get_send_route(request.id) == "sim_tg:owner-direct"
 
 
-@pytest.mark.parametrize("code,message,expected", [("unavailable", "微信确认未发送 auth_required", "微信登录失效了，需要重新扫码"), ("unauthorized", "其他渠道", "渠道登录失效了"), ("unavailable", "微信登录已失效", "微信登录失效了，需要重新扫码")])
+@pytest.mark.parametrize("code,message,expected", [("unavailable", "确认未发送 auth_required", "渠道登录失效了，需要重新登录"), ("unauthorized", "其他渠道", "渠道登录失效了"), ("unavailable", "登录已失效", "渠道登录失效了")])
 def test_plain_login_failure(code, message, expected):
     from hypo_agent.outbound.engine import plain_send_failure
     from hypo_agent.schema import AgentError

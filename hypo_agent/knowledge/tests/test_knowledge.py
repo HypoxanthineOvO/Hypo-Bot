@@ -50,7 +50,7 @@ def by_category(ctx, place=POLARIS):
 async def test_rules_capture_server_facts_with_sources_and_masking(ctx):
     capture(ctx, POLARIS, CRYO)
     fault = await say(ctx, "R7525 那台风扇报错了，已经报修，工单号 RMA12345")
-    phone = await say(ctx, "售后工程师电话 13812345678，邮箱 alice.wang@vendor.example.test", account="visitor-qq")
+    phone = await say(ctx, "售后工程师电话 13812345678，邮箱 alice.wang@vendor.com", account="visitor-qq")
     await say(ctx, "低温模拟这周跑通了", place="cryo", title="低温项目对接群")
     await say(ctx, "下周需要提交测试报告", place="cryo", title="低温项目对接群")
     summary = await knowledge.run(ctx, force=True)
@@ -64,7 +64,7 @@ async def test_rules_capture_server_facts_with_sources_and_masking(ctx):
     # 主题键只存带盐摘要，不留明文。
     assert all(e.key.startswith("h_") and len(e.key) == 34 for e in knowledge.all_entries(ctx))
     quote = contact.evidence[0].quote
-    assert "13812345678" not in quote and "[手机号]" in quote and "[邮箱]" in quote and "vendor.example.test" not in quote
+    assert "13812345678" not in quote and "[手机号]" in quote and "[邮箱]" in quote and "vendor.com" not in quote
     ev = cats["incident"][0].evidence[0]
     assert (ev.evt_id, ev.at, ev.place_key) == (fault.id, fault.occurred_at, POLARIS)
     assert cats["incident"][0].person_ids == [p.id for p in ctx.store.persons.list(limit=None) if p.name == "学弟小王"]
@@ -268,7 +268,7 @@ def test_mask_and_extract_rules():
     ("售后电话 +86-138-1234-5678 记一下", "1234", "[手机号]"),
     ("售后座机 021-68881234 记一下", "68881234", "[电话]"),
     ("售后座机 (0755) 86001234 记一下", "86001234", "[电话]"),
-    ("售后邮箱 alice.wang@vendor.example.test 记一下", "alice.wang", "[邮箱]"),
+    ("售后邮箱 alice.wang@vendor.com 记一下", "alice.wang", "[邮箱]"),
     ("售后微信 wxid_ab12cd34ef 记一下", "wxid_ab12cd34ef", "[账号]"),
 ])
 def test_mask_covers_each_contact_format_and_matches_judge(raw, leak, mark):
@@ -279,7 +279,7 @@ def test_mask_covers_each_contact_format_and_matches_judge(raw, leak, mark):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("contact", ["138 1234 5678", "138-1234-5678", "+86 13812345678", "021-68881234",
-                                     "alice.wang@vendor.example.test", "wxid_ab12cd34ef"])
+                                     "alice.wang@vendor.com", "wxid_ab12cd34ef"])
 async def test_every_persisted_field_is_redacted(ctx, contact):
     capture(ctx, POLARIS)
     # 待办主题键取自正文开头、工单号字段取自正文：两处都不能留原文。

@@ -9,8 +9,8 @@ rules:
 places:
   - place_key: sim_qq:project-group
     title: GPU 项目群
-    speak_policy: authorized
     kind: group
+    speak_policy: authorized
     audience_level: 2
     rhythm: {window_s: 1, max_size: 20, max_wait_s: 5, cooldown_s: 10}
   - {place_key: 'sim_qq:ideas-group', title: 想法群, kind: group, audience_level: 4}

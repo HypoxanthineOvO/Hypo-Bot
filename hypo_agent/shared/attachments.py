@@ -1,7 +1,11 @@
+"""Shared attachment registration and sticker provenance helpers (Layer 0)."""
+from __future__ import annotations
+
 import mimetypes
-import stat
 from pathlib import Path
-from hypo_agent.schema import AgentError, Content, FileRef, Label, Model, RawContent, new_id
+import stat
+
+from hypo_agent.schema import AgentError, Content, FileRef, Label, Model, new_id
 
 
 class StickerOrigin(Model):
@@ -10,25 +14,22 @@ class StickerOrigin(Model):
     origin_asset_id: str
 
 
-def sticker_origin(event, ref):
+def sticker_origin(event, ref) -> dict:
     value = event.metadata.get("sticker_origins", {}).get(ref.path)
     return StickerOrigin.model_validate(value).model_dump() if value else {}
 
 
-class AttachmentResult(Model):
-    sticker_origin: StickerOrigin | None = None
-    name: str | None = None
-    status: str
-    content: RawContent | None = None
-
-
-class AttachmentBatch(Model):
-    items: list[AttachmentResult]
-
-
-def register_content(ctx, channel_id, event_id, raw_content):
+def register_content(ctx, channel_id, event_id, raw_content, *, file_meta: dict | None = None):
     content = []
     root = (ctx.store.path / "files").resolve()
+    event_meta = {}
+    events_repo = getattr(ctx.store, "events", None)
+    if events_repo is not None:
+        event = events_repo.get(event_id)
+        if event is not None:
+            event_meta = event.metadata.get("channel_v1") or {}
+    asset_paths = event_meta.get("asset_paths") or {}
+    asset_dims = event_meta.get("asset_dimensions") or {}
     for part in raw_content:
         if part.type == "text":
             if part.path:
@@ -49,9 +50,30 @@ def register_content(ctx, channel_id, event_id, raw_content):
         size = info.st_size
         if part.size is not None and part.size != size:
             raise AgentError("invalid_request", "附件大小与登记信息不一致")
-        ref = FileRef(id=new_id("fil"), path=part.path, name=part.name or path.name,
+        extra_meta = {}
+        mapped_asset_id = (file_meta or {}).get("asset_id") or asset_paths.get(part.path)
+        if mapped_asset_id:
+            extra_meta["asset_id"] = mapped_asset_id
+            dims = asset_dims.get(mapped_asset_id) or {}
+            if dims.get("original_width") and dims.get("original_height"):
+                extra_meta["original_width"] = int(dims["original_width"])
+                extra_meta["original_height"] = int(dims["original_height"])
+            if "preview_only" in dims:
+                extra_meta["preview_only"] = bool(dims["preview_only"])
+        if file_meta:
+            for k in ("original_width", "original_height", "preview_only"):
+                if k in file_meta and file_meta[k] is not None:
+                    extra_meta[k] = file_meta[k]
+        ref = FileRef(
+            id=new_id("fil"),
+            path=part.path,
+            name=part.name or path.name,
             mime=part.mime or mimetypes.guess_type(path.name)[0] or "application/octet-stream",
-            size=size, labels=[Label(info_class="unclassified")], origin=event_id)
+            size=size,
+            labels=[Label(info_class="unclassified")],
+            origin=event_id,
+            **extra_meta,
+        )
         ctx.store.files.put(ref)
         content.append(Content(type=part.type, text=part.text, file_id=ref.id))
     return content

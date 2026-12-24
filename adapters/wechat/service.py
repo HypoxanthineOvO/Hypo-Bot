@@ -1073,7 +1073,9 @@ class WechatAdapter:
         return AdapterCapabilities(can_send=enabled, read_only=not enabled, render_markdown_plain=enabled,
             can_send_file=enabled and binding.allow_send_files and any(
                 supports(account, kind) for kind in ("file", "image", "video", "voice", "media_batch")),
-            can_send_sticker=enabled and supports(account, "sticker"))
+            can_send_sticker=enabled and supports(account, "sticker"),
+            adapter_kind="wechat", supports_refetch=True,
+            supports_typing=enabled, supports_contact_requests=enabled)
 
     def _get_send_row(self, channel_id: str, snd_id: str):
         with storage():

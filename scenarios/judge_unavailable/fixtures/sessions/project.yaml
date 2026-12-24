@@ -1,0 +1,18 @@
+node: GPU 模拟器项目
+cases:
+  - expect: note
+    steps:
+      - type: tool_call
+        data:
+          name: capability.call
+          arguments: {capability_id: project.sessions.recent, args: {project: gpu}}
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            target: {owner_tier: info, topic: 项目}
+            content:
+              - type: text
+                text: GPU 模拟器现在在 3090Ti 校准阶段；判断器恢复后已补判并汇报给本人。
+      - type: text
+        data: {text: 已补判并向本人汇报项目进展。}

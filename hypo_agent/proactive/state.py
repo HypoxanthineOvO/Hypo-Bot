@@ -15,7 +15,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from hypo_agent.shared.owner_state import OWNER_STATE_KEY
 
-IDLE_FAILURE_LIMIT = 3
+IDLE_MAX_FAILURES = 3
 
 DDL = """
 CREATE TABLE IF NOT EXISTS owner_state (
@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS mp_cursor (
     account TEXT, conversation TEXT, scanned_at TEXT NOT NULL, PRIMARY KEY(account, conversation));
 CREATE TABLE IF NOT EXISTS mp_pending (
     article TEXT PRIMARY KEY, source TEXT UNIQUE NOT NULL, published TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mp_group_candidates (
+    article TEXT PRIMARY KEY, published TEXT NOT NULL, collected_at TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS mp_seen (
     article TEXT PRIMARY KEY, source TEXT UNIQUE NOT NULL, receipt TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS x_radar_seen (
@@ -53,6 +55,8 @@ CREATE TABLE IF NOT EXISTS x_radar_group_deliveries (
 CREATE INDEX IF NOT EXISTS ix_x_radar_group_day ON x_radar_group_deliveries(target, day);
 CREATE TABLE IF NOT EXISTS x_radar_group_pending (
     batch_id TEXT NOT NULL, target TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(batch_id, target));
+CREATE TABLE IF NOT EXISTS x_radar_event_ttl (
+    url TEXT PRIMARY KEY, hours REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS x_radar_share_cards (
     id TEXT PRIMARY KEY, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS x_radar_share_queue (
@@ -91,6 +95,12 @@ CREATE TABLE IF NOT EXISTS x_radar_materials (
     topics TEXT NOT NULL,
     score REAL NOT NULL,
     worthy_for_group INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS family_care_schedule (
+    target TEXT PRIMARY KEY, deliver_at TEXT NOT NULL, plan TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS family_care_facts (
+    target TEXT NOT NULL, source_type TEXT NOT NULL, event_date TEXT NOT NULL,
+    canonical_topic TEXT NOT NULL, entity TEXT NOT NULL, sent_at TEXT NOT NULL,
+    PRIMARY KEY(target, source_type, event_date, canonical_topic, entity));
 CREATE TABLE IF NOT EXISTS family_care_pending (
     target TEXT PRIMARY KEY, topic_hash TEXT NOT NULL, message_hash TEXT NOT NULL, message TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS family_care_sent (
@@ -298,13 +308,23 @@ class State:
         return bool(self.read("SELECT 1 FROM mp_seen WHERE article=? OR source=?",
                               (article, source), table="mp_seen"))
 
-    def stage_mp(self, items, completed, at):
+    def recent_mp_candidates(self, since):
+        rows = self.read("SELECT payload, collected_at FROM mp_group_candidates WHERE published >= ? ORDER BY published DESC",
+                         (_utc_iso(since),), table="mp_group_candidates")
+        return [dict(json.loads(payload), collected_at=stamp) for payload, stamp in rows]
+
+    def stage_mp(self, items, completed, at, *, group_since=None):
         with self.open() as db:
             for item in items:
                 db.execute("""INSERT OR IGNORE INTO mp_pending
                     SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM mp_seen WHERE article=? OR source=?)""",
                     (item["article"], item["source"], item["published"], json.dumps(item),
                      item["article"], item["source"]))
+            if group_since is not None:
+                db.execute("DELETE FROM mp_group_candidates WHERE published < ?", (_utc_iso(group_since),))
+                db.executemany("INSERT OR IGNORE INTO mp_group_candidates VALUES (?,?,?,?)",
+                               [(item["article"], _utc_iso(parse_time(item["published"])), _utc_iso(at),
+                                 json.dumps(item)) for item in items])
             db.executemany("""INSERT INTO mp_cursor VALUES(?,?,?) ON CONFLICT(account, conversation)
                 DO UPDATE SET scanned_at=max(scanned_at, excluded.scanned_at)""",
                 [(account, conversation, _utc_iso(at)) for account, conversation in completed])
@@ -457,7 +477,7 @@ class State:
                                    (task_id, task_hash)).fetchone()
                 previous_count, episode, alert_reason, alerted = retry or (0, None, None, None)
                 attempts = previous_count + 1
-                if attempts >= IDLE_FAILURE_LIMIT or blocked:
+                if attempts >= IDLE_MAX_FAILURES or blocked:
                     alert_reason = reason or summary
                 next_retry_at = at + timedelta(hours=2 ** min(attempts - 1, 3))
                 db.execute("""INSERT OR REPLACE INTO idle_task_retry
@@ -613,14 +633,14 @@ class State:
             db.execute("DELETE FROM x_radar_selection_health WHERE id=1")
 
     def record_source_blocked(self, source: str, status: str, detail: str, *, at: datetime,
-                              cooldown_seconds: int = 21600) -> bool:
+                              cooldown_seconds: int = 21600, alert: bool = True) -> bool:
         stamp = at.isoformat()
         with self.open() as db:
             db.execute("BEGIN IMMEDIATE")
             previous = db.execute("SELECT status,changed_at,alerted_at FROM x_radar_source_health WHERE source=?",
                                   (source,)).fetchone()
             old_status, changed_at, alerted_at = previous if previous else (None, stamp, None)
-            should_alert = (old_status == "ok" or alerted_at is None
+            should_alert = alert and (old_status == "ok" or alerted_at is None
                             or _utc(at) - _utc(parse_time(alerted_at)) >= timedelta(seconds=cooldown_seconds))
             db.execute("""INSERT INTO x_radar_source_health VALUES(?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET
                 status=excluded.status, changed_at=excluded.changed_at, alerted_at=excluded.alerted_at,
@@ -632,12 +652,12 @@ class State:
     def record_source_ok(self, source: str, *, at: datetime, detail: str = "ok") -> bool:
         with self.open() as db:
             db.execute("BEGIN IMMEDIATE")
-            previous = db.execute("SELECT status FROM x_radar_source_health WHERE source=?", (source,)).fetchone()
+            previous = db.execute("SELECT alerted_at FROM x_radar_source_health WHERE source=?", (source,)).fetchone()
             db.execute("""INSERT INTO x_radar_source_health VALUES(?, 'ok', ?, NULL, ?)
                 ON CONFLICT(source) DO UPDATE SET status='ok', alerted_at=NULL, detail=excluded.detail,
                 changed_at=CASE WHEN status='ok' THEN changed_at ELSE excluded.changed_at END""",
                 (source, at.isoformat(), detail))
-        return previous is not None and previous[0] != "ok"
+        return previous is not None and previous[0] is not None
 
     def stage_radar(self, key, urls, selection, at):
         all_urls = list(dict.fromkeys(candidate for url in urls for candidate in (url, canonical_url(url)) if candidate))
@@ -723,24 +743,47 @@ class State:
             return None
         return _utc(parse_time(rows[0][0]))
 
-    def prune_expired_radar_shares(self, at: datetime) -> int:
-        stamp = _utc_iso(at)
-        with self.open() as db:
-            return db.execute(
-                "UPDATE x_radar_share_queue SET status='expired' WHERE status IN ('pending','queued') AND expires_at <= ?",
-                (stamp,),
-            ).rowcount
+    @staticmethod
+    def _radar_deadlines(db, hours, target=None):
+        # Old queues may have been extended many times. Only explicit event sources get extra time.
+        events = table_exists(db, "x_radar_event_ttl")
+        event_join = "LEFT JOIN x_radar_event_ttl e ON e.url=q.url" if events else ""
+        rows = db.execute(f"""SELECT q.id, q.created_at, q.expires_at, m.collected_at, s.first_seen_at,
+                   {"e.hours" if events else "NULL"}
+            FROM x_radar_share_queue q LEFT JOIN x_radar_materials m ON m.url=q.url
+            LEFT JOIN x_radar_seen s ON s.url=q.url {event_join}
+            WHERE q.status IN ('pending','queued') AND (? IS NULL OR q.target=?)""", (target, target))
+        deadlines = {}
+        for key, created, expiry, collected, seen, event_hours in rows:
+            start = min(_utc(parse_time(t)) for t in (created, collected, seen) if t)
+            deadlines[key] = min(_utc(parse_time(expiry)), start + timedelta(hours=event_hours or hours))
+        return deadlines
 
-    def enqueue_radar_shares(self, target: str, items: list[dict], *, max_pending: int, at: datetime) -> dict:
-        stamp = _utc_iso(at)
+    def radar_deadlines(self, hours):
+        if not self.path.is_file():
+            return {}
+        with core_db(self.path) as db:
+            return self._radar_deadlines(db, hours) if table_exists(db, "x_radar_share_queue") else {}
+
+    @classmethod
+    def _expire_radar_shares(cls, db, at, hours, target=None):
+        deadlines = cls._radar_deadlines(db, hours, target)
+        db.executemany("""UPDATE x_radar_share_queue SET expires_at=?
+            WHERE id=? AND expires_at > ?""",
+            [(_utc_iso(expiry), key, _utc_iso(expiry)) for key, expiry in deadlines.items()])
+        return db.execute("""UPDATE x_radar_share_queue SET status='expired'
+            WHERE status IN ('pending','queued') AND expires_at <= ? AND (? IS NULL OR target=?)""",
+            (_utc_iso(at), target, target)).rowcount
+
+    def prune_expired_radar_shares(self, at: datetime, *, hours=24) -> int:
+        with self.open() as db:
+            db.execute("BEGIN IMMEDIATE")
+            return self._expire_radar_shares(db, at, hours)
+
+    def enqueue_radar_shares(self, target: str, items: list[dict], *, max_pending: int, at: datetime, hours=24) -> dict:
         inserted = 0
         with self.open() as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                "UPDATE x_radar_share_queue SET status='expired' WHERE target=? "
-                "AND status IN ('pending','queued') AND expires_at <= ?",
-                (target, stamp),
-            )
             for item in items:
                 cur = db.execute(
                     """INSERT OR IGNORE INTO x_radar_share_queue(
@@ -763,19 +806,17 @@ class State:
                     ),
                 )
                 inserted += cur.rowcount
+                if cur.rowcount and item.get("event_hours"):
+                    db.execute("INSERT OR IGNORE INTO x_radar_event_ttl VALUES (?,?)", (item["url"], item["event_hours"]))
                 if cur.rowcount and item.get("card"):
                     db.execute("INSERT INTO x_radar_share_cards VALUES (?,?)",
                                (item["id"], json.dumps(item["card"], ensure_ascii=False)))
+            self._expire_radar_shares(db, at, hours, target)
             self._promote_radar_shares(db, max_pending, target=target)
             queued, pending = db.execute(
                 """SELECT COUNT(CASE WHEN status='queued' THEN 1 END), COUNT(CASE WHEN status='pending' THEN 1 END)
                    FROM x_radar_share_queue WHERE target=?""", (target,),
             ).fetchone()
-            db.execute("""UPDATE x_radar_share_queue SET expires_at=MAX(expires_at,
-                    strftime('%Y-%m-%dT%H:%M:%S+00:00', created_at, '+25 hours'),
-                    strftime('%Y-%m-%dT%H:%M:%S+00:00', due_at, '+3 hours'))
-                WHERE target=? AND status='queued'""",
-                (target,))
         return {"inserted": inserted, "queued": queued, "pending": pending}
 
     @staticmethod
@@ -793,12 +834,12 @@ class State:
         with self.open() as db:
             self._promote_radar_shares(db, max_pending)
 
-    def defer_radar_shares(self, due_at, expires_at, *, at, target=None):
+    def defer_radar_shares(self, due_at, *, at, target=None):
         with self.open() as db:
-            return db.execute("""UPDATE x_radar_share_queue SET due_at=?, expires_at=MAX(expires_at, ?)
+            return db.execute("""UPDATE x_radar_share_queue SET due_at=?
                 WHERE status IN ('pending','queued') AND due_at < ? AND expires_at > ?
                 AND (? IS NULL OR target=?)""",
-                (_utc_iso(due_at), _utc_iso(expires_at), _utc_iso(due_at), _utc_iso(at), target, target)).rowcount
+                (_utc_iso(due_at), _utc_iso(due_at), _utc_iso(at), target, target)).rowcount
 
     def due_radar_shares_by_target(self, at: datetime) -> list[dict]:
         stamp = _utc_iso(at)
@@ -841,13 +882,13 @@ class State:
             seen_urls = tuple(dict.fromkeys(candidate for candidate in (url, canonical_url(url)) if candidate))
             db.executemany("UPDATE x_radar_seen SET pushed=1 WHERE url=?", ((candidate,) for candidate in seen_urls))
 
-    def reschedule_radar_share(self, item_id: str, *, due_at: datetime, expires_at: datetime | None = None,
+    def reschedule_radar_share(self, item_id: str, *, due_at: datetime,
                                increment_attempts: bool = False) -> None:
         with self.open() as db:
             db.execute("""UPDATE x_radar_share_queue
-                SET due_at=?, expires_at=MAX(expires_at, COALESCE(?, expires_at)), attempts=attempts+?
+                SET due_at=?, attempts=attempts+?
                 WHERE id=? AND status='pending'""",
-                (_utc_iso(due_at), _utc_iso(expires_at) if expires_at else None, int(increment_attempts), item_id))
+                (_utc_iso(due_at), int(increment_attempts), item_id))
 
     def mark_radar_share_status(self, item_id: str, status: str, *, increment_attempts: bool = False) -> None:
         with self.open() as db:
@@ -869,13 +910,13 @@ class State:
                 (target,),
             ).rowcount
 
-    def update_radar_share_due_times(self, updates: list[tuple[str, datetime, datetime]]) -> None:
+    def update_radar_share_due_times(self, updates: list[tuple[str, datetime]]) -> None:
         if not updates:
             return
         with self.open() as db:
             db.executemany(
-                "UPDATE x_radar_share_queue SET due_at=?, expires_at=MAX(expires_at, ?) WHERE id=? AND status='pending'",
-                [(_utc_iso(due_at), _utc_iso(expires_at), item_id) for item_id, due_at, expires_at in updates],
+                "UPDATE x_radar_share_queue SET due_at=? WHERE id=? AND status='pending'",
+                [(_utc_iso(due_at), item_id) for item_id, due_at in updates],
             )
 
     def save_materials(self, materials: list[dict], *, jsonl_path: str | Path | None = None) -> int:
@@ -1036,16 +1077,29 @@ class State:
                          (target,), table="family_care_pending")
         return rows[0] if rows else None
 
-    def stage_family_care(self, target, topic_hash, message_hash, message):
+    def family_care_plan(self, target):
+        rows = self.read("SELECT deliver_at,plan FROM family_care_schedule WHERE target=?",
+                         (target,), table="family_care_schedule")
+        return dict(json.loads(rows[0][1]), deliver_at=rows[0][0]) if rows else None
+
+    def family_care_shared(self, target, since):
+        return set(self.read("""SELECT source_type,event_date,canonical_topic,entity FROM family_care_facts
+            WHERE target=? AND event_date>=?""", (target, since), table="family_care_facts"))
+
+    def stage_family_care(self, target, plan):
         with self.open() as db:
-            db.execute("INSERT INTO family_care_pending VALUES(?,?,?,?)", (target, topic_hash, message_hash, message))
+            db.execute("INSERT OR REPLACE INTO family_care_schedule VALUES(?,?,?)",
+                       (target, plan["deliver_at"], json.dumps(plan, ensure_ascii=False)))
 
     def clear_family_care_pending(self, target):
         with self.open() as db:
+            db.execute("DELETE FROM family_care_schedule WHERE target=?", (target,))
             db.execute("DELETE FROM family_care_pending WHERE target=?", (target,))
 
-    def record_family_care_delivery(self, target, at, day, topic_hash, message_hash):
+    def record_family_care_delivery(self, target, at, day, plan):
         with self.open() as db:
             db.execute("INSERT INTO family_care_deliveries VALUES(?,?,?,?,?)",
-                       (target, _utc(at).isoformat(), day, topic_hash, message_hash))
-            db.execute("DELETE FROM family_care_pending WHERE target=?", (target,))
+                       (target, _utc(at).isoformat(), day, plan["topic_hash"], plan["message_hash"]))
+            db.executemany("INSERT INTO family_care_facts VALUES(?,?,?,?,?,?)",
+                           [(target, *fact, _utc_iso(at)) for fact in plan["facts"]])
+            db.execute("DELETE FROM family_care_schedule WHERE target=?", (target,))

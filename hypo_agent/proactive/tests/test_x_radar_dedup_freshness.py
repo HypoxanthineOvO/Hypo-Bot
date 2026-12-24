@@ -391,7 +391,7 @@ def test_recent_group_chat_messages_filters_pairs_placeholders_and_fails_open(tm
 
 @pytest.mark.asyncio
 async def test_stage2_draft_group_shares_passes_recent_shares_and_group_chat(tmp_path):
-    assert "主体感" in SHARE_SYSTEM
+    assert "群友会立刻想接话" in SHARE_SYSTEM
     assert "recent_group_shares" in SHARE_SYSTEM
     assert "recent_group_chat" in SHARE_SYSTEM
     assert "研究/学术方向" in SHARE_SYSTEM

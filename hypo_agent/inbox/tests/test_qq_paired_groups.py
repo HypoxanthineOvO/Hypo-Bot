@@ -534,3 +534,39 @@ async def test_paired_group_dedups_unverified_member_and_owner_without_binding(c
     assert len(ctx.store.deliveries.list(trace_id=owner_self.bat_id)) == 0
     assert len(ctx.store.deliveries.list(trace_id=bot_owner.bat_id)) == 1
     assert ctx.store.person_by_account("qq", "owner-unregistered-openid") is None
+
+
+async def test_first_owner_reply_recognizes_cross_view_quote_on_non_chatroom_same_platform(ctx):
+    from hypo_agent.inbox.paired_places import first_owner_reply
+    from hypo_agent.schema import Content, Place, RawEvent, Sender
+
+    ctx.config.current.channels.channels.extend([
+        Channel(id="qq_a", title="QQ小号", seen_from="assistant", paired_with="qq_o",
+                endpoint="http://adapter/qq_a", self_account="bot-qq", token="fixture", platform="qq"),
+        Channel(id="qq_o", title="QQ大号", seen_from="owner", paired_with="qq_a",
+                endpoint="http://adapter/qq_o", self_account="owner-qq", token="fixture", platform="qq"),
+    ])
+    save_paired_places(ctx.store, "qq_a:100001001", "qq_o:100001001")
+    at = ctx.now()
+    question, = await ctx.inbox.accept("qq_a", [RawEvent(
+        dedup_key="qq_a:m-100",
+        occurred_at=at,
+        seen_from="assistant",
+        from_self=False,
+        place=Place(id="100001001", kind="group", title="测试群"),
+        sender=Sender(account="u-1", display_name="群友"),
+        content=[Content(type="text", text="明天几点开会？")],
+    )])
+    owner_reply, = await ctx.inbox.accept("qq_o", [RawEvent(
+        dedup_key="qq_o:m-101",
+        occurred_at=at + timedelta(seconds=5),
+        seen_from="owner",
+        from_self=True,
+        place=Place(id="100001001", kind="group", title="测试群"),
+        sender=Sender(account="owner-qq", display_name="本人"),
+        reply_to="m-100",
+        content=[Content(type="text", text="下午两点")],
+    )])
+    found = first_owner_reply(ctx, question.id, False)
+    assert found is not None and found.id == owner_reply.id
+

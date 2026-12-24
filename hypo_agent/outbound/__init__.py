@@ -41,6 +41,9 @@ class Outbound(SendEngine):
                 request = stored
             if request.status not in ("approved", "sending", "unknown"):
                 return request
+            if self.ctx.stickers.is_inline_child(request):
+                # Only orphaned best-effort attempts reach recovery. Never insert them into a later turn.
+                return await self.failed(request, Error(code="unavailable", message="自动表情未确认，跳过重发"))
             unchecked = legacy_unchecked(request)
             if unchecked and request.status == "approved":
                 return self.block_unchecked(request)

@@ -17,7 +17,7 @@ from adapters.telegram.mapping import to_raw_event
 from hypo_agent.config.models import Channel
 from hypo_agent.schema import AgentError, PlaceTarget, SendContent, SendRequest, TelegramNotifyRequest
 
-CHAT = 1000000001
+CHAT = 8420000001
 THREAD = 12345
 BOT_TOKEN = "123456789:synthetic_test_token-00000000"
 AUTH = {"Authorization": "Bearer fake-channel-token"}
@@ -65,7 +65,7 @@ async def test_env_whitelist_and_owner_read_only_validation(telegram_settings):
     make, binding, channel, _ = telegram_settings
     assert load_env_file(binding["token_env_file"]) == {
         "TELEGRAM_BOT_TOKEN": BOT_TOKEN, "TELEGRAM_OWNER_CHAT_ID": str(CHAT)}
-    for ids in ([], ["1000000001"], [True]):
+    for ids in ([], ["8420000001"], [True]):
         with pytest.raises(ValidationError):
             TelegramChannelBinding(token_env_file="fixture.env", allowed_chat_ids=ids)
     with pytest.raises(ValidationError):

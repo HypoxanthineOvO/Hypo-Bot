@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { AcpNodeSession } from "../src/acp-node.ts";
+import { classifyInferenceError } from "../src/sdk.ts";
+import { AcpNodeSession, detectAcpErrorBanner } from "../src/acp-node.ts";
 import { AcpProcessHost } from "../src/acp-process.ts";
 
 async function temp(t: TestContext) {
@@ -43,9 +44,17 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line =
   if (req.method === "initialize") {
     send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
   } else if (req.method === "session/load") {
+    if (p.cwd?.endsWith("/load-auth")) {
+      send({ jsonrpc: "2.0", id: req.id, error: { message: "UNAUTHENTICATED (code 401): expired" } });
+      return;
+    }
     if (sessions.has(p.sessionId)) send({ jsonrpc: "2.0", id: req.id, result: {} });
     else send({ jsonrpc: "2.0", id: req.id, error: { message: "session not found" } });
   } else if (req.method === "session/new") {
+    if (p.cwd?.endsWith("/logged-out")) {
+      send({ jsonrpc: "2.0", id: req.id, error: { message: "You are not logged in" } });
+      return;
+    }
     const sid = "sid-" + process.pid + "-" + (++counter);
     sessions.set(sid, p.cwd);
     send({ jsonrpc: "2.0", id: req.id, result: { sessionId: sid } });
@@ -60,6 +69,11 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line =
     const text = p.prompt[0].text;
     if (!sessions.has(sid)) {
       send({ jsonrpc: "2.0", id: req.id, error: { message: "unknown session" } });
+    } else if (text.includes("rpc-auth")) {
+      send({ jsonrpc: "2.0", id: req.id, error: { message: "invalid_grant" } });
+    } else if (text.includes("banner:")) {
+      update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: text.split("banner:")[1] } });
+      send({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } });
     } else if (text.includes("crash")) {
       process.exit(3);
     } else if (text.includes("hang:")) {
@@ -340,3 +354,93 @@ for (const kind of ["director", "manager", "chat"] as const) {
     } else check("read_file");
   });
 }
+
+test("ACP error banners are short standalone warnings", () => {
+  for (const message of [
+    "Authentication expired. Please log back in.",
+    "UNAUTHENTICATED (code 401): Request had invalid authentication credentials...",
+    "PERMISSION_DENIED (code 403): forbidden",
+    "You are not logged into Antigravity.",
+    "Please sign in",
+    "invalid_grant",
+  ]) {
+    assert.deepEqual(detectAcpErrorBanner(" ⚠ " + message), { kind: "auth", message });
+  }
+  for (const message of [
+    "INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+    "RESOURCE_EXHAUSTED (code 429): quota exceeded",
+  ]) {
+    assert.deepEqual(detectAcpErrorBanner("⚠️ " + message), { kind: "provider", message });
+  }
+  for (const message of ["not logged in", "You are not logged into Antigravity.", "not signed in", "please log in", "please log back in", "Please sign in",
+    "UNAUTHENTICATED", "invalid_grant", "PERMISSION_DENIED"]) {
+    assert.equal(classifyInferenceError(new Error(message)), "upstream_auth");
+  }
+  assert.equal(classifyInferenceError(new Error("403 rate limit exceeded")), "rate_limited");
+  const banner = "⚠ Authentication expired. Please log back in.";
+  for (const reply of [
+    "遇到这个提示请重新登录：" + banner,
+    banner + "\n\n处理方法如下",
+    "⚠ 注意保存",
+    "⚠ 该接口返回 403，请检查 token",
+    "⚠ 该 API 有 rate limit",
+    banner + "x".repeat(1000),
+  ]) {
+    assert.equal(detectAcpErrorBanner(reply), undefined);
+  }
+});
+
+test("ACP auth errors during session/load propagate without falling back to session/new", async t => {
+  const f = await fixture(t);
+  const { session, dir } = await f.make("load-auth");
+  await writeFile(join(dir, "acp-state.json"), JSON.stringify({ sessionId: "saved-sid", generation: 2 }));
+  const shared = f.director();
+  await assert.rejects(session.ensureReady(), /UNAUTHENTICATED/);
+  assert.equal(shared.running, false);
+  const methods = (await calls(f.root)).map(call => call.method);
+  assert.ok(methods.includes("session/load"));
+  assert.ok(!methods.includes("session/new"));
+});
+
+test("ACP auth errors during session/new and prompt retire the process, provider errors keep it", async t => {
+  const f = await fixture(t);
+  const loggedOut = await f.make("logged-out");
+  const shared = f.director();
+  await assert.rejects(loggedOut.session.ensureReady(), /not logged in/);
+  assert.equal(shared.running, false);
+  const { session } = await f.make("ready");
+  await assert.rejects(session.prompt("banner:⚠ INVALID_ARGUMENT (code 400): bad request"), /ACP provider error/);
+  assert.equal(shared.running, true);
+  const epoch = shared.epoch;
+  await assert.rejects(session.prompt("rpc-auth"), /invalid_grant/);
+  assert.equal(shared.running, false);
+  assert.match((await session.prompt("ok")).text, /^echo:/);
+  assert.equal(shared.epoch, epoch + 1);
+});
+
+test("ACP expiry lets a busy peer finish before replacing the shared process", async t => {
+  const f = await fixture(t);
+  const a = await f.make("first");
+  const b = await f.make("second");
+  await Promise.all([a.session.ensureReady(), b.session.ensureReady()]);
+  const shared = f.director();
+  const epoch = shared.epoch;
+  const slow = b.session.prompt("slow:beta");
+  await assert.rejects(a.session.prompt("banner:⚠ Authentication expired."), /ACP authentication error/);
+  assert.equal(shared.running, true);
+  assert.equal((await slow).text, "beta1;beta2;beta3;");
+  await b.session.ensureReady();
+  assert.equal(shared.epoch, epoch + 1);
+});
+
+test("ACP expiry retires an idle shared process even without a following turn", async t => {
+  const f = await fixture(t);
+  const a = await f.make("first");
+  const b = await f.make("second");
+  await Promise.all([a.session.ensureReady(), b.session.ensureReady()]);
+  const slow = b.session.prompt("slow:beta");
+  await assert.rejects(a.session.prompt("banner:⚠ Authentication expired."), /ACP authentication error/);
+  await slow;
+  await delay(1_050);
+  assert.equal(f.director().running, false);
+});

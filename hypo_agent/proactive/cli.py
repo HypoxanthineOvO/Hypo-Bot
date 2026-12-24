@@ -18,11 +18,11 @@ from .family_care import run_family_care
 from .idle_scheduler import resolve_idle_tasks, resolve_idle_tasks_document, run_idle_scheduler
 from .idle_tasks_doc import parse_idle_tasks_markdown, render_idle_tasks_markdown
 from .llm import failure_detail
-from .mp_radar import run_mp_radar
+from .mp_radar import group_candidates, run_mp_radar
 from .pulse import run_pulse
-from .state import State, stable_key
+from .state import State, stable_key, utc_now
 from .usage_stats import collect_usage_stats, format_usage_report
-from .x_radar import drain_x_radar_queue, run_x_radar
+from .x_radar import drain_x_radar_queue, purge_stale_shares, run_x_radar
 
 
 def _stage_core_images(ctx, image_paths: list[str] | None, request_id: str) -> list[SendContent]:
@@ -127,22 +127,24 @@ async def run_job(kind, snapshot, directory, *, dry_run=False, core_path=None, s
     config = snapshot.proactive
     if kind == "mp_radar":
         return await run_mp_radar(snapshot, directory, dry_run=dry_run, at=at)
-    notifier = OpsNotifier(config_dir=directory)
     if kind == "idle_scheduler":
+        notifier = None if config.idle_scheduler.director_owned else OpsNotifier(config_dir=directory)
         return await run_idle_scheduler(
             config.idle_scheduler, config.llm_providers, dry_run=dry_run, notifier=notifier, sender=sender, at=at, clock=clock,
             owner_state=State(config.pulse.state_db_path) if config.pulse.enabled else None,
             core_path=core_path, base_dir=directory.parent, classmate_audit_rules=snapshot.gate.classmate_project_audits,
         )
+    notifier = OpsNotifier(config_dir=directory)
     if kind == "x_radar":
         owner = snapshot.notify.important
         return await run_x_radar(config.x_radar, config.llm_providers, dry_run=dry_run,
+            collect_mp=lambda now: group_candidates(config.mp_radar, now),
             notifier=notifier, sender=sender, owner_target=(owner.channel_id, owner.place_id), at=at)
     if kind == "x_radar_drip":
         return await drain_x_radar_queue(config.x_radar, dry_run=dry_run, sender=sender, at=at)
     if kind == "family_care":
         return await run_family_care(config.family_care, config.llm_providers, dry_run=dry_run,
-                                     core_path=core_path, sender=sender, at=at)
+                                     core_path=core_path, sender=sender, at=at, clock=clock)
     return await run_pulse(config.pulse, config.llm_providers, checkpoint=kind == "proactive_checkpoint",
                            recap=kind == "proactive_recap", dry_run=dry_run,
                            core_path=core_path, notifier=notifier, sender=sender, at=at)
@@ -195,7 +197,9 @@ def main(argv=None):
             sub.add_argument("--checkpoint", action="store_true")
             sub.add_argument("--recap", action="store_true")
         elif name == "x-radar":
-            sub.add_argument("--drain-only", action="store_true")
+            mode = sub.add_mutually_exclusive_group()
+            mode.add_argument("--drain-only", action="store_true")
+            mode.add_argument("--purge-stale-shares", action="store_true", help="仅标记过期群分享，不采集或发送")
     send = commands.add_parser("send", help="发送资讯或转发微信原卡片")
     send.add_argument("--config-dir", type=Path, default=Path("config"))
     send.add_argument("--target", required=True, help="channel_id:place_id")
@@ -230,10 +234,22 @@ def main(argv=None):
         if args.command == "pulse":
             kind = ("proactive_recap" if args.recap else "proactive_checkpoint" if args.checkpoint
                     else "proactive_pulse")
+        elif args.command == "x-radar" and args.purge_stale_shares:
+            cfg = snapshot.proactive.x_radar
+            now = utc_now()
+            if args.dry_run or snapshot.gate.dry_run:
+                deadlines = State(cfg.state_db_path).radar_deadlines(cfg.drip_expire_hours)
+                print(json.dumps({"would_expire": sum(t <= now for t in deadlines.values())}))
+            else:
+                print(json.dumps({"expired": purge_stale_shares(cfg, at=now)}))
+            return 0
         elif args.command == "x-radar" and args.drain_only:
             kind = "x_radar_drip"
         env_db = os.environ.get("HYPO_AGENT_DB_PATH")
         core_path = Path(env_db).expanduser().resolve() if env_db else args.config_dir.parent / "core.db"
+        if (kind == "idle_scheduler" and snapshot.proactive.idle_scheduler.director_owned
+                and not (args.dry_run or snapshot.gate.dry_run)):
+            parser.error("director_owned 由核心值班调度投递，独立命令请使用 --dry-run 预览")
         sender = adapter_sender(snapshot, files_root=args.config_dir.parent / "files", core_path=core_path,
                                 dry_run=args.dry_run)
         if args.command == "send":

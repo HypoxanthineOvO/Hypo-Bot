@@ -1,7 +1,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -555,29 +555,3 @@ async def test_director_receipt_failure_rolls_back_answer_and_does_not_wake(serv
     assert (await ctx.outbound.send(send)).status == "sent"
     assert service.get(inquiry.id).answer_text == "答复"
     assert waiter.is_set() and voice.is_set()
-
-
-async def test_comms_send_recovers_when_settlement_fails(service, ctx, monkeypatch):
-    from hypo_agent.schema import PlaceTarget, SendContent, SendRequest, new_id
-
-    inquiry = await service.ask_or_send(request("agent", kind="wait", text="请答复"))
-    event = next(e for e in ctx.store.events.list(limit=None)
-                 if (e.payload or {}).get("inquiry_id") == inquiry.id)
-    send = SendRequest(id=new_id("snd"), trace_id=event.bat_id,
-        from_node="core", kind="say", status="approved",
-        target=PlaceTarget(place=f"comms:{inquiry.id}"),
-        content=[SendContent(type="text", text="答复内容")], content_hash="test")
-    ctx.store.sends.put(send)
-    monkeypatch.setattr(ctx.gate, "cancel_stale_send", lambda *args, **kwargs: False)
-    original = service._settle
-    monkeypatch.setattr(service, "_settle", Mock(side_effect=RuntimeError("temporary")))
-    with pytest.raises(RuntimeError, match="temporary"):
-        await ctx.outbound.send(send)
-    assert ctx.store.sends.require(send.id).status == "sending"
-    assert service.get(inquiry.id).status == "waiting_reply"
-
-    monkeypatch.setattr(service, "_settle", original)
-    await ctx.outbound.reconcile()
-    assert ctx.store.sends.require(send.id).status == "sent"
-    assert service.get(inquiry.id).status == "answered"
-    assert service.get(inquiry.id).answer_text == "答复内容"

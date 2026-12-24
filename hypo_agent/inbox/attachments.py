@@ -1,8 +1,32 @@
 """原始附件只登记引用，不读取文件内容。"""
 import hashlib
 import json
-from hypo_agent.shared.attachments import AttachmentBatch, AttachmentResult, StickerOrigin, register_content, sticker_origin
+
+from hypo_agent.schema import Model, RawContent
+from hypo_agent.shared.attachments import StickerOrigin, register_content, sticker_origin
 from .media import STICKER_ATTACHMENT
+
+__all__ = [
+    "StickerOrigin",
+    "sticker_origin",
+    "register_content",
+    "AttachmentResult",
+    "AttachmentBatch",
+    "fingerprint",
+    "saved_fingerprint",
+    "remember",
+]
+
+
+class AttachmentResult(Model):
+    sticker_origin: StickerOrigin | None = None
+    name: str | None = None
+    status: str
+    content: RawContent | None = None
+
+
+class AttachmentBatch(Model):
+    items: list[AttachmentResult]
 
 
 def fingerprint(raw):

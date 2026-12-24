@@ -10,8 +10,10 @@ from hypo_agent.timezones import get_timezone
 from croniter import croniter
 from hypo_agent import followup, knowledge
 from hypo_agent.config.runtime import Schedule
+from hypo_agent.gate.night_mode import is_night_voice_quiet
 from hypo_agent.proactive import SCHEDULE_TYPES
 from hypo_agent.proactive.cli import core_sender, run_job
+from hypo_agent.proactive.family_care import run_family_care
 from hypo_agent.proactive.llm import failure_detail
 from hypo_agent.proactive.smarthome_wake import SmartWake
 from hypo_agent.proactive.state import State
@@ -89,7 +91,7 @@ class Duty:
             specs = [config.x_radar.model, config.x_radar.share_model]
         elif name == "family_care":
             specs = [config.family_care.model]
-        elif name == "idle_scheduler":
+        elif name == "idle_scheduler" and not config.idle_scheduler.director_owned:
             idle = config.idle_scheduler
             specs = [pool.model_spec for pool in idle.pool_policies.values() if pool.enabled]
             specs.extend([idle.dynamic_propose.matcher_model, idle.active_audit.model])
@@ -121,7 +123,7 @@ class Duty:
             elif result.get("failed") or result.get("status") == "failed":
                 error = dict(stage=slot, code="job_failed")
         if not self.ctx.config.current.gate.dry_run and any(result.get(key) for key in (
-                "materials", "op_ids", "asked", "sent", "executed", "proposed", "audits", "dynamic_proposed")):
+                "director_woken", "materials", "op_ids", "asked", "sent", "executed", "proposed", "audits", "dynamic_proposed")):
             health["last_output_at"] = at
         if result.get("awaiting_human_acceptance"):
             health["awaiting_human_acceptance"] = result["awaiting_human_acceptance"]
@@ -133,6 +135,41 @@ class Duty:
         self.ctx.gate.meta_put("duty:slot:" + slot, health)
         if error:
             self.ctx.log(trace, "G1", "error", "主动任务执行失败", outcome="failed", detail={"slot": slot, **error})
+
+    def idle_director_busy(self, config, now):
+        ctx = self.ctx
+        last = ctx.gate.meta_get("duty:last_idle_wake")
+        if last and now - datetime.fromisoformat(last) < timedelta(minutes=config.director_cooldown_minutes):
+            return True
+        director = ctx.nodes.director().id
+        # Reports and follow-up work retain the trace of the triggering timer.
+        tasks = ctx.store.tasks.list(owner_node=director, limit=None,
+                                     status_in=("running", "waiting_other", "waiting_owner"))
+        deliveries = ctx.store.deliveries.list(node_id=director, status_in=("queued", "submitted"), limit=None)
+        traces = {task.trace_id for task in tasks if task.executor} | {item.trace_id for item in deliveries}
+        batches = ctx.store.batches.get_many(traces)
+        events = ctx.store.events.get_many(event_id for batch in batches.values() if batch.place_key == "internal"
+                                           for event_id in batch.event_ids)
+        return any((event.payload or {}).get("type") == "idle_window" for event in events.values())
+
+    async def run_proactive(self, event, snapshot):
+        name = event.payload["type"]
+        now = self.ctx.now()
+        owned = name == "idle_scheduler" and snapshot.proactive.idle_scheduler.director_owned
+        if owned and self.idle_director_busy(snapshot.proactive.idle_scheduler, now):
+            return {"status": "yielded"}
+        result = await run_job(name, snapshot, self.ctx.config.directory,
+            dry_run=snapshot.gate.dry_run, core_path=self.ctx.store.db_path,
+            sender=None if owned or name == "mp_radar" else core_sender(self.ctx),
+            at=now, clock=self.ctx.now)
+        if owned and "idle_window" in result and not snapshot.gate.dry_run:
+            window = result["idle_window"]
+            window["quiet_hours"] = window["quiet_hours"] or is_night_voice_quiet(self.ctx, now)
+            wake, fresh = await self.emit("idle_window:" + event.bat_id, window)
+            if fresh:
+                self.ctx.gate.meta_put("duty:last_idle_wake", wake.received_at.isoformat())
+                result["director_woken"] = True
+        return result
 
     async def dispatch_proactive(self, event):
         name = event.payload["type"]
@@ -147,10 +184,7 @@ class Duty:
             health = self.start_slot(slot, name)
             try:
                 snapshot = self.ctx.config.current
-                result = await run_job(name, snapshot, self.ctx.config.directory,
-                              dry_run=snapshot.gate.dry_run,
-                              core_path=self.ctx.store.db_path,
-                              sender=None if name == "mp_radar" else core_sender(self.ctx), at=self.ctx.now(), clock=self.ctx.now)
+                result = await self.run_proactive(event, snapshot)
             except asyncio.CancelledError:
                 self.finish_slot(slot, health, event.bat_id, {}, dict(stage=name, code="cancelled"))
                 raise
@@ -198,6 +232,7 @@ class Duty:
             await self.maintain_pi_sessions(now)
             await self.maintain_journal_archive(now)
             await self.x_radar_drip(now)
+            self.family_care_due(now)
             await self.ctx.gate.flush_pending_voice_nudges()
             await self.sync_smart_home(now)
             await self.deferred_deliveries(now)
@@ -254,6 +289,33 @@ class Duty:
         except Exception as exc:
             self.ctx.log("system", "G1", "error", "更新家居提醒失败，下一轮再试", outcome="failed",
                          detail={"type": type(exc).__name__})
+
+    def family_care_due(self, now):
+        snapshot = self.ctx.config.current
+        cfg = snapshot.proactive.family_care
+        job = self.proactive_jobs.get("family_care")
+        if not cfg.enabled or snapshot.gate.dry_run or (job and not job.done()):
+            return
+        slot = "family_care_delivery"
+        try:
+            plan = State(cfg.state_db_path).family_care_plan(cfg.target_place)
+            if not plan or datetime.fromisoformat(plan["deliver_at"]) > now:
+                return
+        except Exception as exc:
+            self.finish_slot(slot, self.start_slot(slot, slot), "system", {}, failure_detail(exc, slot))
+            return
+
+        async def deliver():
+            health = self.start_slot(slot, slot)
+            try:
+                result = await run_family_care(cfg, snapshot.proactive.llm_providers, sender=core_sender(self.ctx),
+                    core_path=self.ctx.store.db_path, at=self.ctx.now(), delivery_only=True, clock=self.ctx.now)
+            except Exception as exc:
+                self.finish_slot(slot, health, "system", {}, failure_detail(exc, slot))
+            else:
+                self.finish_slot(slot, health, "system", result)
+
+        self.proactive_jobs["family_care"] = asyncio.create_task(deliver(), name=slot)
 
     async def x_radar_drip(self, now):
         try:

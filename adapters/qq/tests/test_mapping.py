@@ -370,3 +370,20 @@ async def test_owner_view_echo_is_audit_only(ctx, mixed):
         await pump(ctx, ctx.store.batches.require(batch.id))
         ctx.runtime.deliver.assert_awaited_once()
         assert [e.id for e in ctx.runtime.deliver.await_args.args[0].events] == [peer.id]
+
+
+def test_assistant_numeric_mentions_and_self_echo():
+    binding = ChannelBinding(channel_id="qq", account="qq-small", assistant_names=["HYX 的小助理"])
+    channel = Channel(id="qq", endpoint="http://adapter/qq", token="fixture", seen_from="assistant",
+                      self_account="12345")
+
+    def mapped(**kwargs):
+        payload = {"id": "milky:1", "conversationId": "group:123", "senderId": "42", "text": "你好",
+                   "timestamp": "2026-11-22T01:00:00+00:00", **kwargs}
+        return to_raw_event(binding, channel, payload, place_title="群聊", sender_name="成员", place_kind="group")
+
+    assert mapped(senderId="12345").from_self
+    assert mapped(mentions={"users": [12345]}).mentions_assistant
+    assert mapped(quote={"senderId": "12345"}).mentions_assistant
+    assert mapped(text="HYX 的小助理 在吗").mentions_assistant
+    assert not mapped(mentions={"all": True, "self": True}).mentions_assistant

@@ -33,14 +33,9 @@ def get(ctx, bat_id):
     return FollowUp.model_validate_json(row[0]) if row else None
 
 
-def pending_receipt(item):
-    return item.snd_id is not None and item.send_status not in TERMINAL_SENDS
-
-
 def indexed(item):
-    """等待本人回复或提醒回执的候选。"""
-    return item.status == "waiting" or (item.status in ("overdue", "lapsed") and (
-        item.replied_at is None or pending_receipt(item)))
+    """进索引的候选：还在等，或到期后还没记到回复。"""
+    return item.status == "waiting" or (item.status in ("overdue", "lapsed") and item.replied_at is None)
 
 
 def put(ctx, item):
@@ -77,7 +72,7 @@ def prune_index(ctx, now):
 
 
 def active_items(ctx, now):
-    """计时检查只看还在等的，和 24 小时内到期、仍缺回复或回执的候选。"""
+    """计时检查只看还在等的，和 24 小时内到期、还没记到回复的；走索引，不扫全部 meta。"""
     prune_index(ctx, now)
     return _select(ctx, "f.status = 'waiting' OR f.due_at > julianday(?)",
                    ((now - LATE_REPLY_WINDOW).isoformat(),))
@@ -896,13 +891,11 @@ async def run(ctx):
                 await notify_director(ctx, item, cfg)
             else:
                 await remind(ctx, item)
-        else:
-            if pending_receipt(item):
+        elif item.replied_at is None:
+            if item.snd_id and item.send_status not in TERMINAL_SENDS:
                 send = ctx.store.sends.get(item.snd_id)
                 if send and send.status != item.send_status:
                     record_reminder(ctx, item, send)
-            if item.replied_at is not None:
-                continue
             reply = first_reply(ctx, item)
             if reply:
                 item.replied_at, item.reply_evt_id = reply.occurred_at, reply.id

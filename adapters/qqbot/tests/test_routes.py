@@ -18,7 +18,7 @@ async def test_http_auth_health_detail_capabilities_and_error_redaction(applicat
         assert (await api.get("/qq/v1/capabilities")).json() == {
             "can_send": True, "can_send_file": True, "can_send_voice": True, "read_only": False,
             "max_text_len": 10000, "supports_topics": False, "reports_members": False,
-            "render_markdown_plain": False,
+            "render_markdown_plain": False, "adapter_kind": "qqbot", "supports_refetch": False,
         }
         assert (await api.get("/qq/v1/health")).json() == {
             "ok": False, "last_received_at": None, "last_sent_at": None,

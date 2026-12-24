@@ -55,7 +55,7 @@ def original_topic(ctx, request, route):
     return None
 
 
-def prepare(ctx, request, route, caps, *, replay=False, auto_sticker=None):
+def prepare(ctx, request, route, caps, *, replay=False):
     place = ctx.store.places.get(route)
     if effective_speak_policy(place) == "silent":
         raise PayloadFailure(Error(code="forbidden", message="场所未允许助手发言，整条消息未发送"))
@@ -86,8 +86,14 @@ def prepare(ctx, request, route, caps, *, replay=False, auto_sticker=None):
             resolved = iter(ctx.stickers.prepare(request, route, caps, source_parts, automatic=False))
             content = [next(resolved) if part.type == "sticker" else part
                        for part in content]
-        elif auto_sticker:
-            content.extend(ctx.stickers.prepare(request, route, caps, [auto_sticker], automatic=True))
+        elif replay and ctx.gate.meta_get(f"sticker:payload:{request.id}:{route}"):
+            # Only pre-upgrade mixed payloads need the original order on idempotent replay.
+            legacy = ctx.gate.meta_get(f"sticker:selection:{request.id}") or {}
+            if legacy.get("id") and legacy.get("route") == route:
+                parts = ctx.stickers.selected_parts(legacy)
+                images = ctx.stickers.prepare(request, route, caps, parts, automatic=True)
+                split = int(legacy.get("before", False))
+                content = images[:split] + content + images[split:]
     except AgentError as exc:
         raise PayloadFailure(exc.error) from exc
     target = ctx.gate.effective_owner_target(request)

@@ -646,7 +646,195 @@ async def test_browser_failure_preserves_only_safe_diagnostics(tmp_path, caplog,
     assert "private" not in repr(result) + caplog.text
     if stage == "navigate":
         assert detail["http_status"] == 403 and detail["reason"] == "net::ERR_HTTP_RESPONSE_CODE_FAILURE"
+        cfg = radar_config(tmp_path, target_urls=[X_HOME])
+        state = State(cfg.state_db_path)
+        assert not state.path.exists()
+        state.record_source_ok("x", at=AT)
+        socket.recv = AsyncMock(side_effect=list(map(json.dumps, replies)))
+        await run_x_radar(cfg, {}, collect=collect, at=AT)
+        status, stored = state.read("SELECT status, detail FROM x_radar_source_health WHERE source='x'")[0]
+        assert status == "http_403" and json.loads(stored) == detail
+        assert "private" not in stored
+        assert state.record_source_blocked("x", "login_required", "login", at=AT)
     elif stage == "cdp":
         assert detail["cdp_code"] == -32000 and detail["method"] == "Page.navigate"
     else:
         assert detail["js_error"] == "TypeError"
+
+
+async def test_agent_reach_json_argv_timeout_and_missing_binary(tmp_path, caplog):
+    from hypo_agent.proactive.reach_sources import collect_agent_reach
+
+    # Replay the CLI JSON contract over actual subprocess pipes, including an option-like query fragment.
+    binary = tmp_path / "agent-reach"
+    binary.write_text("""#!/usr/bin/env python3
+import json, sys, time
+channel, action, *args = sys.argv[1:]
+if channel == 'slow':
+    time.sleep(5)
+if channel == 'offline':
+    print(json.dumps({'ok': False, 'error': 'private'}))
+    sys.exit(1)
+else:
+    print(json.dumps({'ok': True, 'items': [{
+        'title': 'model demo', 'url': 'https://www.' + channel + '.com/demo', 'author': 'creator',
+        'published_at': '2026-11-24T04:00:00Z', 'text': json.dumps(args),
+        'raw': {'play': 1234, 'duration': '04:10', 'bvid': 'BV123', 'liked_count': 89, 'token': 'private'}
+    }]}))
+""")
+    binary.chmod(0o700)
+    query = "AI demo ; --help"
+    cfg = radar_config(tmp_path, agent_reach_bin=str(binary), feed_timeout_s=0.5, agent_reach_sources=[
+        dict(channel="bilibili", query=query, limit=4), dict(channel="xiaohongshu", action="hot"),
+        dict(channel="offline", action="hot"), dict(channel="slow", action="hot")])
+    rows = await collect_agent_reach(cfg)
+    assert [r["source"] for r in rows] == ["bilibili", "xiaohongshu"]
+    assert json.loads(rows[0]["text"].splitlines()[-1]) == [query, "--limit", "4"]
+    assert json.loads(rows[1]["text"].splitlines()[-1]) == ["--limit", "10"]
+    assert rows[0]["engagement"]["play"] == 1234 and rows[1]["engagement"]["liked_count"] == 89
+    assert "private" not in repr(rows) + caplog.text
+    assert "channel=offline action=hot code=SourceUnavailable" in caplog.text and "TimeoutError" in caplog.text
+    cfg.agent_reach_bin = str(tmp_path / "missing")
+    assert await collect_agent_reach(cfg) == []
+    assert "FileNotFoundError" in caplog.text
+
+
+async def test_targeted_feed_has_independent_slots_and_hard_event_deadline(tmp_path):
+    from hypo_agent.proactive.x_radar import purge_stale_shares
+
+    family = "wechat:family"
+    lab = "wechat:lab"
+    cfg = radar_config(tmp_path, target_urls=[X_HOME], max_posts_per_run=15, max_highlights=15,
+                       drip_delivery=True, wechat_targets=["wechat:legacy"],
+                       group_routes=[dict(target=lab), dict(target=family, topics=["音乐会"])],
+                       rss_feeds=[dict(url=FEED, topics=["文物展"], target_routes=[family], max_age_hours=72)])
+    xml = RSS.split("<item><title>Second")[0] + "</channel></rss>"
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=xml))
+
+    async def rss(config):
+        return await collect_rss_feeds(config, http_transport=transport)
+
+    x = [dict(url=f"https://x.com/demo/status/{n}", text="新模型", handle="demo", author="A",
+              timestamp=AT.isoformat(), engagement={"likes": "123"}) for n in range(15)]
+
+    async def select(spec, providers, system, prompt, **kwargs):
+        assert family not in prompt + system
+        rows = json.loads(prompt)
+        assert len(rows) == 16 and rows[0]["engagement"]["likes"] == "123"
+        return LlmResponse(json.dumps({"highlights": [
+            dict(url=r["url"], title=r["text"], highlight="实测", score=.75 if r["url"] == ARTICLE else .99,
+                 worthy_for_group=True) for r in rows]}), "radar", "test")
+
+    notifier = SimpleNamespace(deliver=AsyncMock(return_value=DeliveryResult(True, True)))
+    result = await run_x_radar(cfg, {}, collect=AsyncMock(return_value=x), collect_rss=rss, at=AT,
+                               model_invoke=select, notifier=notifier)
+    assert len(result["highlights"]) == 16 and notifier.deliver.await_count == 15
+    state = State(cfg.state_db_path)
+    rows = state.list_radar_share_queue(status=None)
+    assert [r["target"] for r in rows if r["url"] == ARTICLE] == [family]
+    assert purge_stale_shares(cfg, at=AT + timedelta(hours=24)) == 30
+    assert purge_stale_shares(cfg, at=AT + timedelta(hours=72)) == 1
+
+
+async def test_null_vetoes_generic_route_and_copy_is_professional(tmp_path):
+    from hypo_agent.proactive.x_radar import SYSTEM, SHARE_SYSTEM, Highlight, format_group_item
+
+    assert all(word in SYSTEM for word in ("新模型发布", "额度", "降智", "融资", "诉讼", "发射卫星"))
+    assert "随手转发" not in SHARE_SYSTEM and "我刷到" in SHARE_SYSTEM
+    item = Highlight(url=ARTICLE, title="新模型", highlight="实测", score=.95, worthy_for_group=True,
+                     group_copy={"lab": "量子位说，首字延迟降低 40%😂"})
+    assert format_group_item(item, copy_key="lab") == "首字延迟降低 40%\n" + ARTICLE
+    cfg = radar_config(tmp_path, share_model="test/writer", group_routes=[dict(target="wechat:lab")])
+    model = AsyncMock(side_effect=[
+        LlmResponse(json.dumps({"highlights": [item.model_dump()]}), "radar", "test"),
+        LlmResponse(json.dumps({"copies": {ARTICLE: None}}), "writer", "test")])
+    result = await run_x_radar(cfg, {}, collect=AsyncMock(return_value=parse_feed_xml(RSS)),
+                               model_invoke=model, dry_run=True, at=AT)
+    assert result["preview"]["groups"]["wechat:lab"] == []
+
+
+@pytest.mark.parametrize("challenge", [True, False])
+async def test_rendered_http_403_checks_challenge_before_browser_failure(tmp_path, challenge):
+    socket = CDPSocket()
+    page = {"url": X_HOME, "title": "Forbidden", "hasTurnstile": challenge}
+    replies = [
+        {"id": 1, "result": {}},
+        {"method": "Network.requestWillBeSent", "params": {"requestId": "doc", "type": "Document"}},
+        {"method": "Network.responseReceived", "params": {"requestId": "doc", "response": {"status": 403}}},
+        {"method": "Network.responseReceived", "params": {"requestId": "doc", "response": {"status": "bad"}}},
+        {"id": 2, "result": {"frameId": "main"}},
+        {"id": 3, "result": {}},
+        {"id": 4, "result": {"result": {"value": page}}},
+    ]
+    socket.recv = AsyncMock(side_effect=list(map(json.dumps, replies)))
+
+    async def collect(_config):
+        return await read_tab(socket, X_HOME, 10)
+
+    cfg = radar_config(tmp_path, target_urls=[X_HOME])
+    notifier = SimpleNamespace(deliver=AsyncMock(return_value=None))
+    result = await run_x_radar(cfg, {}, collect=collect, notifier=notifier, at=AT)
+    assert socket.calls[-1]["params"]["expression"] == PAGE_STATE_JS
+    state = State(cfg.state_db_path)
+    status, alerted = state.read("SELECT status, alerted_at FROM x_radar_source_health WHERE source='x'")[0]
+    if challenge:
+        assert result["auth_block_reason"] == status == "cloudflare_challenge"
+        assert alerted == AT.isoformat()
+    else:
+        assert status == "http_403" and alerted is None
+        assert result["browser_error"]["http_status"] == 403
+    await run_x_radar(cfg, {}, collect=AsyncMock(return_value=[]), notifier=notifier, at=AT + timedelta(minutes=1))
+    assert state.read("SELECT status, alerted_at FROM x_radar_source_health") == [("ok", None)]
+    assert [call.kwargs["severity"] for call in notifier.deliver.await_args_list] == (
+        ["alert", "info"] if challenge else [])
+
+
+def test_agent_reach_hot_stats_and_published_time():
+    from hypo_agent.config.proactive import AgentReachSource
+    from hypo_agent.proactive.reach_sources import parse_items
+
+    stats = dict(view=9234, danmaku=52, like=321, coin=17, favorite=101, share=6)
+    video = dict(title="模型实测", url="https://www.bilibili.com/video/BV123",
+                 published_at=int(AT.timestamp() * 1000), raw=dict(bvid="BV123", stats=stats, pic="//i1.hdslb.com/p.jpg"))
+    source = AgentReachSource(channel="bilibili", action="hot")
+    row, = parse_items({"ok": True, "items": [video]}, source)
+    assert row["timestamp"] == AT.isoformat()
+    assert row["engagement"] == dict(stats, bvid="BV123")
+    assert row["thumbnail_url"] == "https://i1.hdslb.com/p.jpg"
+
+    topic = dict(title="部署对比", url="https://www.v2ex.com/t/123", raw={"replies": 23})
+    source = AgentReachSource(channel="v2ex", action="hot")
+    rows = parse_items({"ok": True, "items": [dict(topic, published_at=t)
+                                              for t in (AT.timestamp(), 10**30)]}, source)
+    assert [row["timestamp"] for row in rows] == [AT.isoformat(), ""]
+    assert all(row["engagement"] == {"replies": 23} for row in rows)
+
+
+async def test_inactive_target_does_not_reserve_general_url(tmp_path):
+    from hypo_agent.proactive.x_radar import _select_candidates, group_id
+
+    active, disabled = "wechat:family", "wechat:old"
+    cfg = radar_config(tmp_path, group_routes=[dict(target=active), dict(target=disabled, enabled=False)])
+    first, second = parse_feed_xml(RSS)
+    feeds = [
+        dict(first, target_routes=[disabled], text="disabled"),
+        first,
+        dict(second, target_routes=[disabled, active]),
+        dict(second, target_routes=["wechat:missing", active]),
+    ]
+    posts = await _select_candidates([], feeds, cfg, state=State(cfg.state_db_path), now=AT)
+    assert posts[ARTICLE]["text"] == first["text"] and "target_routes" not in posts[ARTICLE]
+    assert posts[second["url"]]["target_routes"] == [group_id(active)]
+
+
+@pytest.mark.parametrize("body", [
+    '<media:group><media:content url="/c.jpg"/></media:group>',
+    '<media:group><media:thumbnail url="/c.jpg"/></media:group>',
+    '<media:group><media:content medium="image" url="/c.jpg"/></media:group>',
+    '<link rel="enclosure" type="image/jpeg" href="/c.jpg"/>',
+    '<content><![CDATA[<img src="/favicon.ico"><img src="/c.jpg">]]></content>',
+])
+def test_feed_cover(body):
+    xml = f"""<feed xmlns:media="http://search.yahoo.com/mrss/"><entry>
+    <link href="https://news.example/post"/>{body}</entry></feed>"""
+    assert parse_feed_xml(xml)[0]["thumbnail_url"] == "https://news.example/c.jpg"

@@ -53,14 +53,10 @@ TOOL_NOTES = {
         "attachments 每项只填 file_id 或本人指定的 local_path，整信最多 20 MiB。dry_run=true 只预览。"
         "accepted 表示服务器已接收。partial 部分拒收，unknown 结果不明，两者都禁止自动重发。"
         "需要凭据时使用已登记的 PassBridge 注入入口，args 只传登记参数和凭据引用。控制家居或私人设备前核实主人身份或既有设备授权。"
-        "微信文章未归档时用 wechat.article 补读，wechat.attachment.fetch 可指定 quality。微信原库可用 wechat.messages、wechat.search、wechat.message、wechat.context 查历史或引用前后文，"
-        "按当前 place_key 或可见 evt_id 定位。用 wechat.members 查群成员，主主任可查 wechat.contacts、"
-        "wechat.conversations、wechat.resolve_target。重名须核实候选 ID。"
-        "个人 QQ 原库用 qq.messages、qq.search、qq.message、qq.context 查可见会话历史和前后文，"
-        "用完整消息 ID 或可见 evt_id。qq.members 只覆盖群内历史发言人。主主任可查 qq.contacts、"
-        "qq.conversations、qq.resolve_target。INVALID_CURSOR 时去掉 cursor 重新翻页。"
-        "QQ Bot 可用 qqbot.recall 在 2 分钟内按 snd_id 撤回刚发错的消息，用 qqbot.send_detail 查分段回执，用 qqbot.status 查账号或群内状态。"
-        "仅主主任可管理微信社交、转发、撤回和云端收藏。朋友圈以汇报为主，互动和发帖先征得主人同意。表情默认只存本地，主人选定后用 stickers.cloud 的 save 收藏。好友申请通过后，final=false 时用 wechat.contact_requests.list 传 operation_id 查进度。"
+        "始终按当前对话实际所属渠道与会话目标调用对应能力，先用 capability.list 确认该渠道声明的能力，不要对未声明相应能力的渠道或模拟渠道调用平台专属能力（如 `wechat.*`、`qq.*`）。"
+        "若当前渠道已声明历史检索、成员查询或目标解析能力，可按当前 place_key、可见 evt_id 或完整消息编号调用对应工具；重名须核实候选 ID。"
+        "若当前渠道声明了好友/入群申请管理能力（如 `channel.contact_requests.*` 或旧渠道专属能力），仅在主人私聊明确同意后按 request_id 与 expected_version 处理；异步操作未到终态时继续查询进度。"
+        "若当前渠道声明了社交动态、转发、撤回或云端收藏能力，均按权限边界执行；动态类内容以汇报为主，互动和发帖先征得主人同意。表情默认只存本地，主人选定后用 stickers.cloud 的 save 收藏。"
         "附件缺失时，通过 capability.list 查找来源渠道的补拉能力，按登记参数提交 evt_id 或完整消息编号。"
         "拿到 file_id 后用 archive.read。附件仍待下载时，稍后重新发起一次查询。"
         "waiting_ask 表示已有请示在等待本人同意，后续结果由 note 送回。"
@@ -69,12 +65,12 @@ TOOL_NOTES = {
         '提交发送申请。target 指定场所、联系人或本人通知档位；正文必须用 content=[{"type":"text","text":"..."}]（不要传顶层 text）。'
         '本机文件用 {"type":"file","local_path":"/绝对路径/文件"}。'
         '目录表情用 {"type":"sticker","sticker_id":"目录编号"}，由核心核对适用会话。带上来源和必要的 extra_labels。'
-        '微信 target.place 可用 reply_to 引用同会话 evt_id 或微信原消息 id，群内 mentions 填成员 ID 列表。'
-        'QQ Bot 可用 reply_to 引用同会话 evt_id，群内 mentions 填同群 member_openid，个人 QQ 只读。'
-        '引用和 @ 仅附在首段文字，引用失败时不要改发普通文字。'
+        '始终按当前对话实际所属渠道与会话目标发送（优先沿用 `reply_place`），不要把当前会话或模拟渠道的消息误发到其他未涉及渠道。'
+        '若目标渠道声明支持引用和 @，可在 `target.place` 上用 `reply_to` 引用同会话可见 `evt_id` 或原消息编号，群内 `mentions` 填该渠道对应的成员 ID；'
+        '引用和 @ 仅附在首段文字，引用失败时不要改发普通文字。只读观测账号禁止发送。'
         'status 为 unknown 时，告知调用方或本人已提交、待核实，禁止重发、改写正文或拆分重发。'
-        '分享公众号、小红书、X 或网页文章时，先核对收件人和内容。仅在微信会话里优先用 `outbox.send` 发原生 `link` 卡片，填写 `title`、`description`、`url` 和可选的 `thumbnail_url`。Telegram、QQ 等其他渠道用文字发送标题和链接。'
-        '微信视频默认原生发送，语音需 as_voice=true，连续图片或视频用顶层 as_group=true 成组发送。link、music、contact_card、pat、group_note 使用同名内容对象。群 mentions 也可传 all、userIds、positions。微信图片默认发原图，file 条目可指定 image_quality="original" 或 "standard"。'
+        '分享公众号、小红书、X 或网页文章时，先核对收件人和内容。仅在当前目标渠道声明支持原生 `link` 卡片时用 `outbox.send` 发 `link` 对象（填写 `title`、`description`、`url` 和可选的 `thumbnail_url`）；其他渠道用文字发送标题和链接。'
+        '按目标渠道实际支持的能力选择附加选项：需要语音发送时设 `as_voice=true`，连续图片或视频成组发送时设顶层 `as_group=true`，支持原图/原文件选项时可指定 `image_quality` 或 `as_file=true`。'
         '无损 PNG 或单边超过 32768 像素的长图可在 file 条目设 as_file=true 按原文件发送，也可切图或改用 PDF。'
         '正文和相关附件按顺序放进同一次 outbox.send 的 content，避免自动表情插在中间。'
         '部分发送失败时，请勿重发已发文字，只补发确认未发送的内容。'

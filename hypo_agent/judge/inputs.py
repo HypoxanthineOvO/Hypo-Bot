@@ -23,6 +23,10 @@ HISTORY_CHARS = JUDGE_INPUT_CHARS // 5
 SPEAKER_CHARS = JUDGE_INPUT_CHARS // 8
 CANDIDATE_CHARS = JUDGE_INPUT_CHARS // 16
 ATTACHMENT_CHARS = JUDGE_INPUT_CHARS // 16
+GEMINI_TEXT_CHARS = 8_000
+GEMINI_HISTORY_ITEM_CHARS = 2_000
+GEMINI_HISTORY_CHARS = 12_000
+HISTORY_HEADER = "前文（仅供参考，不判断）\n"
 MAX_CANDIDATES = 20
 MEDIA_HISTORY_WINDOW = timedelta(minutes=10)
 
@@ -47,13 +51,36 @@ def effective_b2(category, choices, probabilities, only_matter):
 
 
 
-def history_line(when, message, detailed=False, tz=None):
+def aware_timestamp(when, default=None):
+    if not isinstance(when, datetime) or when.utcoffset() is None:
+        return default
+    return when.timestamp()
+
+
+def elapsed(when, evaluated_at):
+    start, end = aware_timestamp(when), aware_timestamp(evaluated_at)
+    if start is None or end is None or end < start:
+        return None
+    seconds = int(end - start)
+    if seconds < 60:
+        return f"{seconds}s"
+    return f"{seconds // 60}m" if seconds < 3600 else f"{seconds // 3600}h"
+
+
+def _relative(when, evaluated_at):
+    age = elapsed(when, evaluated_at)
+    if not age:
+        return ""
+    return " 刚刚" if age.endswith("s") else f" {age}前"
+
+
+def history_line(when, message, detailed=False, tz=None, evaluated_at=None):
     text = " ".join(message.text.splitlines()).strip()
     if not text:
         return ""
     name = " ".join(message.speaker_name.splitlines())
     at = local_time(when, tz) if detailed or when is None or when.tzinfo is None else f"{when.astimezone(get_timezone(tz)):%Y-%m-%d %H:%M}"
-    return f"{at} {name}：{text}"
+    return f"{at}{_relative(when, evaluated_at)} {name}：{text}"
 
 
 @dataclass(frozen=True)
@@ -94,7 +121,7 @@ def b2_inputs(text, fields, *, place_kind="", place_title="", messages=(), histo
             mentions.append("提到助手")
         inputs["mentions"] = "、".join(mentions)
     if "history" in fields:
-        inputs["history"] = "前文（仅供参考，不判断）\n" + (history or "（无前文）")
+        inputs["history"] = HISTORY_HEADER + (history or "（无前文）")
     return inputs
 
 
@@ -151,6 +178,7 @@ class BatchJudgeContext:
     chime_in_eligible: bool = False
     timezone: str | None = None
     chime_in_rules: tuple[str, ...] = ()
+    place_status: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -222,23 +250,23 @@ def skip_folded(cfg, place, owner, messages):
                    or any(word in m.text.casefold() for word in hints) for m in messages)
 
 
-def _safe_message(message, accounts, show_attachments):
+def _safe_message(message, accounts, show_attachments, limit=None):
     raw = describe_xml_card(message.text, accounts) if show_attachments else message.text
-    return replace(message, text=redact_bounded(raw, accounts), sender_name=system_brief(message.sender_name, accounts))
+    return replace(message, text=redact_bounded(raw, accounts, limit), sender_name=system_brief(message.sender_name, accounts))
 
 
 def _media_inputs(batch, messages):
-    anchor = max((m.at for m in messages if m.at is not None), default=batch.last_message_at)
-    history = [m for m in batch.history if anchor is not None and m.at is not None
+    anchor = max((m.at for m in messages if aware_timestamp(m.at) is not None), default=batch.last_message_at)
+    history = [m for m in batch.history if aware_timestamp(anchor) is not None and aware_timestamp(m.at) is not None
                and anchor - MEDIA_HISTORY_WINDOW <= m.at <= anchor and m.attachments]
     current = [m for m in messages if m.attachments]
     media, labels = [], []
     for scope, group in (("前文", history), ("本批", current)):
-        for m in sorted(group, key=lambda m: (m.at is not None, m.at)):
+        for m in sorted(group, key=lambda m: aware_timestamp(m.at, float("-inf"))):
             name = system_brief(m.speaker_name, batch.private_accounts)
-            attribution = f"{scope} {local_time(m.at, batch.timezone)} {name} "
+            attribution = f"{scope} {local_time(m.at, batch.timezone)}{_relative(m.at, batch.evaluated_at)} {name} "
             for att in m.attachments:
-                media.append(MediaInput(att, attribution, m.at))
+                media.append(MediaInput(att, attribution, m.at if aware_timestamp(m.at) is not None else None))
                 label = attachment_label(att.kind, system_brief(att.title, batch.private_accounts))
                 labels.append(f"{attribution}{label}" if scope == "前文" else label)
     return tuple(media), labels
@@ -260,27 +288,36 @@ def _conversation_inputs(batch, cfg, fields, *, show_attachments, gemini=False, 
     if not has_content:
         raw_text, canonical = "（本条消息没有文字）", False
     if show_time:
-        detailed_text = ("\n".join(f"{local_time(m.at, batch.timezone)} {m.speaker_name}：{line}"
+        detailed_text = ("\n".join(f"{local_time(m.at, batch.timezone)}{_relative(m.at, batch.evaluated_at)} {m.speaker_name}：{line}"
                           for m in messages if m.text for line in m.text.split("\n")) if canonical else raw_text)
     else:
         detailed_text = None
     history = ""
     if "history" in fields:
-        lines = [line for m in batch.history[-cfg.history_limit:]
-                 if (line := history_line(m.at, _safe_message(m, accounts, show_attachments), show_time, batch.timezone))]
-        history = "\n".join(lines) if gemini else fit_for_model(lines, HISTORY_CHARS)
+        limit = GEMINI_HISTORY_ITEM_CHARS if gemini else None
+        lines = [history_line(m.at, _safe_message(m, accounts, show_attachments, limit),
+                              show_time, batch.timezone, batch.evaluated_at)
+                 for m in batch.history[-cfg.history_limit:]]
+        history = fit_for_model(lines, GEMINI_HISTORY_CHARS - len(HISTORY_HEADER) if gemini else HISTORY_CHARS)
     inputs = b2_inputs(raw_text, fields, place_kind=batch.place_kind, place_title=system_brief(batch.place_title, accounts),
                        messages=messages, history=history)
     full_text = detailed_text if detailed_text is not None else inputs["text"]
-    inputs["text"] = full_text if gemini else fit_text(full_text, TEXT_CHARS)
-    if detailed_text is not None:
+    text_limit = GEMINI_TEXT_CHARS if gemini else TEXT_CHARS
+    inputs["text"] = fit_text(full_text, text_limit)
+    if batch.place_status:
+        inputs["place_status"] = batch.place_status
+    decisions = gemini or cfg.implementation == "decisions"
+    if decisions and batch.evaluated_at and (not show_time or not canonical or any(not m.text for m in messages)):
+        inputs["message_times"] = [local_time(m.at, batch.timezone) + _relative(m.at, batch.evaluated_at)
+                                   for m in messages]
+    if detailed_text is not None or (decisions and batch.evaluated_at):
         inputs["last_message_at"] = _timestring(batch.last_message_at, batch.timezone)
         inputs["evaluated_at"] = _timestring(batch.evaluated_at, batch.timezone)
     if attachments:
         inputs["attachments"] = "\n".join(attachments) if gemini else fit_for_model(
             attachments, ATTACHMENT_CHARS, newest_first=False)
     solo_text = raw_text or "\n".join(attachments)
-    return inputs, solo_text if gemini else fit_text(solo_text, TEXT_CHARS), has_content, messages
+    return inputs, fit_text(solo_text, text_limit), has_content, messages
 
 
 def build_batch_questions(batch: BatchJudgeContext, cfg) -> BatchQuestions:

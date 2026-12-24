@@ -96,6 +96,7 @@ class QQBotService:
             can_send=can_send, can_send_file=can_send, can_send_voice=can_send,
             read_only=False, max_text_len=10000, supports_topics=False,
             reports_members=False, render_markdown_plain=not self.binding.markdown_support,
+            adapter_kind="qqbot", supports_refetch=False,
         )
 
     def health(self) -> Health:

@@ -74,10 +74,15 @@ async def test_silent_delivery_times_out_at_idle_limit(ctx, monkeypatch):
 @pytest.mark.parametrize("case", ["running_worker", "owner_replied", "truly_unhandled"])
 async def test_director_failure_notify_respects_worker_and_owner_reply(ctx, monkeypatch, case):
     from unittest.mock import AsyncMock
-    from hypo_agent.schema import Executor, PlaceTarget, SendContent, SendRequest, Task, new_id
+    from hypo_agent.schema import Event, Executor, PlaceTarget, SendContent, SendRequest, Task, new_id
 
     node = ctx.nodes.director()
     dlv = delivery(ctx, node)
+    dlv.events = [Event(
+        id=new_id("evt"), bat_id=dlv.trace_id, kind="message", dedup_key="console:owner:timeout",
+        channel_id="console", from_self=False, sender={"account": "console-owner", "display_name": "本人"},
+        content=[{"type": "text", "text": "帮我查一下目录"}], occurred_at=ctx.now(), received_at=ctx.now(),
+    )]
     notify = AsyncMock()
     monkeypatch.setattr(ctx.gate, "notify_owner", notify)
 

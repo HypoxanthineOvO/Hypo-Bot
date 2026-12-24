@@ -16,6 +16,7 @@ from time import monotonic, time
 import httpx
 
 from hypo_agent.shared.media import image_mime
+from hypo_agent.shared.paired_places import channel_pairs
 from hypo_agent.schema import AgentError
 from .settings import place_names
 
@@ -43,11 +44,21 @@ class EmbeddingInput:
     image: Path | None
 
 
+DIGITS = str.maketrans("零一二三四五六七八九〇", "01234567890")
+
+
 def search_terms(query):
-    terms = set(re.findall(r"[\u4e00-\u9fff]+|[^\W\u4e00-\u9fff]+(?:[-.][^\W\u4e00-\u9fff]+)*", query.casefold()))
-    # Chinese phrases in free-form replies often have no word boundaries.
-    return terms | {word[i:i+2] for word in terms if "\u4e00" <= word[0] <= "\u9fff"
-                    for i in range(len(word) - 1)}
+    query = query.translate(DIGITS)
+    terms = set(re.findall(r"[0-9]+[\u4e00-\u9fff]+|[\u4e00-\u9fff]+|[^\W\u4e00-\u9fff]+(?:[-.][^\W\u4e00-\u9fff]+)*", query.casefold()))
+    # Keep the complete term, the number with its classifier, and Chinese bigrams.
+    result = terms.copy()
+    for word in terms:
+        if match := re.fullmatch(r"([0-9]*)([\u4e00-\u9fff]+)", word):
+            number, chinese = match.groups()
+            if number:
+                result.add(number + chinese[0])
+            result.update(chinese[i:i+2] for i in range(len(chinese) - 1))
+    return result
 
 
 def keyword_score(sticker, terms, *, automatic=False):
@@ -64,6 +75,7 @@ def keyword_score(sticker, terms, *, automatic=False):
     )
     if not automatic:
         fields += ((sticker.id.casefold(), 1.0), (getattr(sticker.source, "packId", "").casefold(), .8))
+    fields = [(value.translate(DIGITS), weight) for value, weight in fields]
     # Each term contributes at most the tag weight, regardless of how many fields match.
     matched = math.fsum(max((weight for value, weight in fields if term in value), default=0)
                         for term in terms)
@@ -72,7 +84,8 @@ def keyword_score(sticker, terms, *, automatic=False):
 
 def _input(sticker, catalog):
     note = sticker.usage_note.strip()
-    text = "\n".join(filter(None, ("" if "收集的表情包" in note else note, sticker.literal.strip())))
+    text = "\n".join(filter(None, ("" if "收集的表情包" in note else note, sticker.literal.strip(),
+                                   " ".join(sticker.tags), sticker.pack_title)))
     image, version = None, None
     if sticker.source.kind == "file" and Path(sticker.source.path).suffix.lower() in IMAGE_SUFFIXES:
         try:
@@ -194,7 +207,7 @@ class StickerEmbeddings:
     async def recall(self, candidates, catalog, route, draft, recent, settings):
         count = min(settings.recall_top_k, len(candidates), 255)
         terms = search_terms(draft)
-        exact_places = place_names(route) - {"global", ""}
+        exact_places = place_names(route, pairs=channel_pairs(self.ctx)) - {"global", ""}
         similarities = {}
         if (count and self.ctx.config.current.judges.implementation != "fake"
                 and not self.ctx.stopping.is_set() and self.next_request_at - monotonic() < TIMEOUT_S
@@ -205,7 +218,7 @@ class StickerEmbeddings:
                         lambda db: _load_cache(db, candidates, catalog))
                     missing = [item for item in inputs.values()
                                if item.sticker_id not in vectors and item.content_hash not in self.failed_hashes]
-                    if missing and len(candidates) > count and (self.fill_task is None or self.fill_task.done()):
+                    if missing and (self.fill_task is None or self.fill_task.done()):
                         self.fill_task = asyncio.create_task(self._fill(missing, key))
                     if vectors:
                         query = f"适合表达这段回复情绪和态度的表情包：{draft}\n前文：{' '.join(recent)}"
@@ -225,4 +238,15 @@ class StickerEmbeddings:
                 return bonus
             return similarities[sticker.id] + bonus + (.03 if exact_places.intersection(sticker.scopes) else 0)
 
-        return sorted(candidates, key=score, reverse=True)[:count]
+        ordered = sorted(candidates, key=score, reverse=True)
+        ranked = ordered[:count]
+        # While the vector index warms up, reserve a small share for lexical matches.
+        if similarities and count >= 4:
+            missing = [s for s in ordered if s.id not in similarities and score(s) > 0]
+            reserved = missing[:max(1, count // 10)]
+            extras = [s for s in reserved if s not in ranked]
+            for item in extras:
+                index = next(i for i in reversed(range(count)) if ranked[i] not in reserved)
+                ranked.pop(index)
+                ranked.append(item)
+        return ranked

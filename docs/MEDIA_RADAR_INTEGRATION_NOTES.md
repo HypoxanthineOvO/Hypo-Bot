@@ -6,31 +6,26 @@
 
 `radar.event.dedup` 默认将新事件和进展登记到 Media-Radar 的本地 SQLite 索引。传入 `record_if_unique: false` 只计算去重结果。五项能力都自动放行。去重登记保留 `effect: write`，部署方按其能力策略启用 `gate: free`，示例地址为 `http://127.0.0.1:18890`。若全局、渠道或会话启用了演习模式，去重调用会返回 `{"dry_run": true}`，并跳过后端调用。
 
-## 为公众号阅读建立独立 Chrome profile
+## 为公众号阅读配置独立匿名浏览器
 
-在装有 WebBridge 扩展的图形环境启动专用 Chrome。首次使用空目录作为 `--user-data-dir`，仅在这个 profile 安装并启用 WebBridge 扩展。保持 Chrome 同步、微信和公众号后台均未登录。
+公众号阅读默认接入本机 Hypo-Browser 2.0 服务 `http://127.0.0.1:18790`（`MediaRadarConfig.wechat.browser_endpoint`，支持 `HYPO_BROWSER_DAEMON_ADDR` 覆盖）。
 
-```bash
-radar_chrome="${XDG_DATA_HOME:-$HOME/.local/share}/hypo-media-radar/chrome"
-install -d -m 700 "$radar_chrome"
-google-chrome --user-data-dir="$radar_chrome" about:blank
-```
-
-在该实例打开 `chrome://version`，确认 Profile Path 位于 `$radar_chrome` 下。核对桥接服务的扩展只连接这个 Chrome 实例。WebBridge session 只区分标签页，浏览器 profile 由 Chrome 实例决定。在专用端点用 `list_tabs` 检查响应。若回包带 `profileDir` 或 `userDataDir`，与专用实例的路径核对。空标签列表只能说明该 session 当前没有标签，仍需在部署端核对 Chrome 进程和扩展连接。
+- 默认 `anonymous_browser` 模式下，读取器会自动向 Hypo-Browser 注册无持久目录的临时托管 Chromium，读完关闭标签并注销实例，明确禁止复用个人已登录实例。
+- 如需绑定固定的隔离目录，可先在 Hypo-Browser 注册带独立 `userDataDir` 的 `playwright-managed` 实例，再将 `wechat.profile_slot.mode` 设为 `assistant_isolated` 并配置 `browser_id` 与 `profile_dir`：
 
 ```bash
-curl --noproxy '*' -fsS http://127.0.0.1:10086/command \
-  -H 'Content-Type: application/json' \
-  -d '{"action":"list_tabs","args":{},"session":"hypo-mediaradar-wxread_check"}'
+curl --noproxy '*' -fsS http://127.0.0.1:18790/health
+hypo-browser browser register '{"browserId":"radar-wxread","driver":"playwright-managed","ownership":"managed","headless":true,"userDataDir":"/path/to/isolated-profile"}'
+hypo-browser browser list
 ```
 
-CLI 启动的 Media-Radar 固定使用默认匿名模式，连接 `http://127.0.0.1:10086`。若日常浏览器已占用该端点，使用单独的回环 WebBridge 端点，并在部署方的 Python 启动配置中把 `MediaRadarConfig.wechat.webbridge_endpoint` 指向专用端点，通过 `MediaRadarEngine(config)` 和 `hypo_media_radar.service.http_app.create_app(engine)` 建立应用。有独立 profile 目录但希望由服务校验目录时，可将 `wechat.profile_slot.mode` 设为 `assistant_isolated`，并填写绝对路径 `wechat.profile_slot.profile_dir`。仅当桥接方缺少路径元数据且部署方已核实其独占该浏览器时，才设置 `wechat.verified_isolated_bridge=true`。
+确保所用实例与日常浏览器独立，未登录浏览器同步、微信或公众号后台。不要复用个人登录实例或仅靠新标签隔离账号。
 
 核实浏览器隔离后再登记 `wechat.article.read`。匿名模式检测到微信登录态，或阅读遇到验证码、风控跳转时，读取返回 `needs_human` 并进入持久冷却。排查后用 `hypo-media-radar wechat reset-cooldown --state-dir "$radar_state" --confirm` 恢复。
 
 ## 启动本地服务
 
-下面的 CLI 示例假设默认 WebBridge 端点已经指向专用浏览器。在服务主机准备独立的状态目录和媒体目录。
+下面的 CLI 示例默认通过 Hypo-Browser 匿名隔离实例读取公众号文章。在服务主机准备独立的状态目录和媒体目录。
 
 ```bash
 radar_state="${XDG_STATE_HOME:-$HOME/.local/state}/hypo-media-radar"

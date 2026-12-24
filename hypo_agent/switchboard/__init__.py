@@ -2,6 +2,7 @@ import asyncio
 from collections import defaultdict
 from hypo_agent.realtime import greeting, pending_ask, superseded
 from .batching import Batching
+from .failover import ChannelFailover
 from .processing import followup_owner_reply, run_batch
 from .state import identify, load, save
 from .tagging import speaker_display
@@ -24,6 +25,13 @@ class Switchboard(Batching):
         self.stopped = False
         self._priority_state = None
         self._priority = {}
+        self.failover = ChannelFailover(ctx)
+
+    def report_primary_failure(self, channel_id: str, code: str, *, detail: str = "") -> None:
+        self.failover.report_primary_failure(channel_id, code, detail=detail)
+
+    def report_primary_status(self, channel_id: str, status: str, *, detail: str = "") -> None:
+        self.failover.report_primary_status(channel_id, status, detail=detail)
 
     def behavior_formal(self, person):
         return behavior_formal(person, self.ctx.config.current.routing.followup)
@@ -51,6 +59,11 @@ class Switchboard(Batching):
 
     async def start(self):
         self.stopped = False
+        self.failover.start()
+
+    async def tick(self):
+        self.failover.sync_background()
+        return await super().tick()
 
     def followup_owner_reply(self, trace_id):
         return followup_owner_reply(self.ctx, trace_id)
@@ -61,6 +74,7 @@ class Switchboard(Batching):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await self.failover.stop()
         self.tasks.clear()
         self._priority.clear()
 

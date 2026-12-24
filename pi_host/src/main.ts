@@ -8,6 +8,7 @@ import { parseAcpProviders } from "./acp-providers.ts";
 import { createHost } from "./http.ts";
 import { createProviderRuntime } from "./provider.ts";
 import { configurePiProxy } from "./proxy.ts";
+import { parseCompactionTriggerTokens } from "./sdk.ts";
 import { officeCommands } from "./worker-tools.ts";
 
 async function removeStaleSocket(path: string): Promise<void> {
@@ -54,8 +55,10 @@ async function main(): Promise<void> {
     dynamicSkillsDir: env.HYPO_PI_DYNAMIC_SKILLS_DIR,
     fallbackModel: env.HYPO_PI_FALLBACK_MODEL,
     fallbackModels: env.HYPO_PI_FALLBACK_MODELS,
+    compactionTriggerTokens: parseCompactionTriggerTokens(env.HYPO_PI_COMPACTION_TRIGGER_TOKENS),
     agyBinary: env.HYPO_PI_AGY_BINARY,
     acpProviders: parseAcpProviders(env.HYPO_PI_ACP_PROVIDERS),
+    promptIdleTimeoutMs: positiveMs(env.HYPO_PI_ACP_IDLE_MS),
     promptSilenceTimeoutMs: positiveMs(env.HYPO_PI_ACP_SILENCE_MS),
     hostEndpoint: {
       socketPath: address,

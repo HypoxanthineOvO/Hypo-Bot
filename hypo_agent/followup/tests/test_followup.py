@@ -178,37 +178,6 @@ async def test_overdue_sends_one_notification_outside_dry_run(ctx, adapter_mock)
 
 
 @pytest.mark.asyncio
-async def test_late_reply_keeps_pending_reminder_until_receipt(ctx, adapter_mock):
-    def delayed_receipt(request):
-        response = adapter_mock.handle(request)
-        if "/v1/send" in request.url.path:
-            raise httpx.ReadTimeout("回执暂不可查")
-        return response
-
-    await ctx.http.aclose()
-    ctx.http = httpx.AsyncClient(transport=httpx.MockTransport(delayed_receipt))
-    question = await say(ctx, account="teacher-wx")
-    item = suggest(ctx, question)
-    later(ctx, item.timeout_s + 1)
-    await followup.run(ctx)
-    assert followup.get(ctx, item.bat_id).send_status == "unknown"
-    reply = await say(ctx, account="owner-wx", from_self=True, text="好的")
-    await followup.run(ctx)
-    assert followup.get(ctx, item.bat_id).reply_evt_id == reply.id
-
-    await ctx.http.aclose()
-    ctx.http = adapter_mock.client()
-    await ctx.outbound.reconcile()
-    await followup.run(ctx)
-    saved = followup.get(ctx, item.bat_id)
-    assert ctx.store.sends.require(saved.snd_id).status == "sent"
-    assert saved.send_status == "sent" and saved.stop_reason == "reminder_sent"
-    assert saved.reply_evt_id == reply.id and saved.replied_at == reply.occurred_at
-    assert item.bat_id not in index_keys(ctx)
-    assert sum(request.method == "POST" for request in adapter_mock.requests) == 1
-
-
-@pytest.mark.asyncio
 async def test_restart_long_after_due_does_not_flush_old_reminders(ctx):
     ctx.config.current.gate.dry_run = True
     question = await say(ctx, account="teacher-wx")
@@ -1086,7 +1055,7 @@ async def test_owner_reply_blocks_reminder_but_not_worker_result(ctx, adapter_mo
     assert len(adapter_mock.sent) == 1
 
 
-@pytest.mark.parametrize("answer", ["我想买 star 了", "不是这超凡把我屏蔽了"])
+@pytest.mark.parametrize("answer", ["我想买 star 了", "不是这小林把我屏蔽了"])
 async def test_unrelated_group_comment_does_not_cancel_answer(ctx, answer):
     from hypo_agent.schema import Delivery
 

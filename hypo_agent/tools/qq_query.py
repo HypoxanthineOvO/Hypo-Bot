@@ -1,4 +1,4 @@
-"""个人 QQ 只读查询及 QQ Bot 撤回与状态查询。"""
+"""QQ 原库查询、助手撤回与官方机器人状态查询。"""
 from pydantic import BaseModel, ConfigDict, Field
 
 from hypo_agent.schema import AgentError, Capability, CapabilityCallResult
@@ -32,6 +32,7 @@ QUERIES = {
 }
 
 BOT_TOOLS = {
+    "qq.recall": (SendRef, "QQ 助手撤回消息", "按 snd_id 撤回助手小号发出的 QQ 消息。", "write"),
     "qqbot.recall": (SendRef, "QQ Bot 撤回消息", "2 分钟内按 snd_id 撤回机器人自己刚发的 QQ 消息。", "write"),
     "qqbot.send_detail": (SendRef, "QQ Bot 发送明细", "按 snd_id 查看 QQ Bot 逐段回执与发送进度。", "read"),
     "qqbot.status": (BotStatus, "QQ Bot 状态", "查询 QQ Bot 账号/网关状态，或指定可见群 place_key 查群内状态。", "read"),
@@ -54,18 +55,23 @@ CAPABILITIES = {
 def visible_to(node, key):
     if key in QUERIES:
         return shared.visible_to(node, key, QUERIES)
-    if key in ("qqbot.recall", "qqbot.send_detail"):
+    if key in ("qq.recall", "qqbot.recall", "qqbot.send_detail"):
         return node.kind in ("director", "manager", "spokesperson")
     return True
 
 
-def _bot_channel_for_send(ctx, node, snd_id):
+def _bot_channel_for_send(ctx, node, snd_id, adapter="qqbot"):
     send = ctx.store.sends.require(snd_id)
     if not is_primary_director(node) and send.from_node != node.id:
         raise AgentError("forbidden", "不能操作其他节点发出的 QQ 消息")
     route = ctx.store.get_send_route(snd_id) or getattr(send.target, "place", None) or ""
     channel_id = route.partition(":")[0] if ":" in route else None
-    return shared.channel_for(ctx, channel_id, "qqbot")
+    if not channel_id:
+        raise AgentError("not_found", "缺少原 QQ 发送渠道")
+    channel = shared.channel_for(ctx, channel_id, adapter)
+    if channel.seen_from != "assistant":
+        raise AgentError("forbidden", "本人 QQ 渠道只读")
+    return channel
 
 
 async def run(ctx, node, delivery, key, arguments):
@@ -75,6 +81,10 @@ async def run(ctx, node, delivery, key, arguments):
         raise AgentError("forbidden", "当前节点无权调用该 QQ Bot 工具")
     model = BOT_TOOLS[key][0]
     args = model.model_validate(arguments)
+    if key == "qq.recall":
+        channel = _bot_channel_for_send(ctx, node, args.snd_id, "qq")
+        data = await adapter_call(ctx, channel, "POST", f"/v1/recall/{shared.segment(args.snd_id)}")
+        return CapabilityCallResult(status="ok", data={**data, "channel_id": channel.id})
     if key == "qqbot.recall":
         channel = _bot_channel_for_send(ctx, node, args.snd_id)
         data = await adapter_call(ctx, channel, "DELETE", f"/v1/send/{shared.segment(args.snd_id)}")

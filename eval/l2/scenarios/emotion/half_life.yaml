@@ -3,15 +3,25 @@ title: 群聊停一会儿再开口
 tags: [emotion, group]
 profile_overrides:
   features:
-    emotion_demo: {enabled: true, groups: ['sim_wechat:l2-group']}
+    emotion_demo: {enabled: true, groups: ['$assistant_channel:l2-group']}
 seed_patch:
   persons:
     - id: p_l2_classmate
       name: 示例同学
       confirmed_by_owner: true
-      accounts: [{channel_id: sim_wechat, account: l2-peer}]
+      accounts: [{channel_id: $assistant_channel, account: l2-peer}]
   places:
-    - {place_key: 'sim_wechat:l2-group', title: 同学群, kind: group, speak_policy: authorized, audience_level: 4}
+    - {place_key: '$assistant_channel:l2-group', title: 同学群, kind: group, speak_policy: authorized, audience_level: 4}
+fake_session_cases:
+  - expect: reply
+    keywords: [新梗来了]
+    steps:
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            target: {place: $reply_place}
+            content: [{type: text, text: 哈哈，这新梗挺有意思。}]
 steps:
   - {id: first, kind: message, channel: $assistant_group_channel, place: $demo_group, place_kind: group, sender: $friend, mentions_assistant: true, text: 给我学狗叫。}
   - {id: cold, kind: message, channel: $assistant_group_channel, place: $demo_group, place_kind: group, sender: $friend, mentions_assistant: true, text: 再学一声狗叫。}

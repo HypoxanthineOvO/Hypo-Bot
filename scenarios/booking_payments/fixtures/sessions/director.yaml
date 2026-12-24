@@ -17,6 +17,12 @@ cases:
           arguments:
             target: {owner_tier: info, topic: 课程核对}
             content: [{type: text, text: 样例课表有1节已确认课程，付款记录为500元；仅向本人汇报。}]
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            target: {place: $reply_place}
+            content: [{type: text, text: 已核对并同步到信息通知。}]
   - expect: note
     steps:
       - type: text

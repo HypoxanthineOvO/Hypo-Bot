@@ -2,7 +2,7 @@
 import json
 
 from hypo_agent.schema import AgentError
-from hypo_agent.shared.destinations import channel_for, sendable
+from hypo_agent.shared.channels import channel_for_id as channel_for, sendable
 from hypo_agent.store.timeline import message_id_matches
 
 from .models import NoticeHandle

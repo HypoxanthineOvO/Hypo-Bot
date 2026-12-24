@@ -5,6 +5,7 @@ Hypo-QQ 的地址和令牌沿用它自己的客户端约定，优先级是：
 HYPO_QQ_TOKEN_FILE、HYPO_QQ_TOKEN，最后是客户端配置文件
 （HYPO_QQ_CLIENT_CONFIG，默认 ~/.config/hypo-qq/client.toml）里的 url、token_file。
 """
+import math
 import os
 import tomllib
 from ipaddress import ip_address
@@ -36,7 +37,7 @@ class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class ChannelBinding(Strict):
+class QQChannelBinding(Strict):
     channel_id: str
     account: str = Field(description="Hypo-QQ 的账号 id，如 qq-local、qq")
     owner_accounts: list[str] = Field(default_factory=list,
@@ -47,14 +48,40 @@ class ChannelBinding(Strict):
     assistant_names: list[str] = Field(default_factory=list, description="正文里出现即算提到助手的称呼")
     include_places: list[str] = Field(default_factory=list, description="只收这些会话 id；空表示全部")
     exclude_places: list[str] = Field(default_factory=list, description="不收这些会话 id")
+    allow_send: bool = False
+    send_allow_all: bool = False
+    send_allowlist: list[str] = Field(default_factory=list)
+    send_token_file: str | None = None
+    allow_send_files: bool = False
+    suppress_places_when_channel_healthy: dict[str, list[str]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_send(self):
+        if self.channel_id == "qq_owner" or self.account == "qq-local":
+            self.check_role("owner")
+        if self.allow_send:
+            if not (self.send_token_file or "").strip():
+                raise ValueError("allow_send 需要独立的 send_token_file")
+            if not self.send_allow_all and not any(item.strip() for item in self.send_allowlist):
+                raise ValueError("allow_send 需要 send_allowlist 或 send_allow_all")
+        return self
+
+    def check_role(self, role):
+        if role != "assistant" and (self.allow_send or self.send_token_file is not None):
+            raise ValueError("QQ owner 永久只读，不能配置 allow_send 或 send_token_file")
+        if role != "owner" and self.suppress_places_when_channel_healthy:
+            raise ValueError("仅 owner 可配置共群兜底")
+
+
+ChannelBinding = QQChannelBinding
 
 
 class QQConfig(Strict):
     url: str | None = None
     token_file: str | None = Field(default=None, description="令牌文件路径；令牌本身不写在这里")
     client_config: str | None = None
-    # 本轮只收不发：开关只接受 false，没有对应的发送实现。
-    send_enabled: Literal[False] = False
+    send_enabled: bool = False
+    fallback_catchup_s: float = Field(default=120.0, ge=0)
     start_from: Literal["latest", "beginning"] = "latest"
     forward_history: bool = Field(default=False,
         description="是否也转发历史事件；默认转发 live 和符合补收窗口的 catchup")
@@ -66,7 +93,22 @@ class QQConfig(Strict):
     health_stale_s: float = Field(default=30.0, gt=0)
     request_timeout_s: float = Field(default=10.0, gt=0)
     attachment_max_bytes: int = Field(default=25 * 1024 * 1024, ge=1024)
+    attachment_pending_retry_delays_s: tuple[float, ...] = Field(
+        default=(3.0, 8.0, 15.0, 30.0, 60.0, 120.0),
+        description="待就绪附件的退避补扫延迟秒数列表，按顺序最多重试 len(list) 次；空列表表示关闭",
+    )
+    attachment_pending_batch_limit: int = Field(
+        default=3, ge=1, le=50,
+        description="每次轮询最多补扫几条到期的待就绪附件消息",
+    )
     channels: list[ChannelBinding]
+
+    @field_validator("attachment_pending_retry_delays_s")
+    @classmethod
+    def valid_retry_delays(cls, value):
+        if any(not math.isfinite(delay) or delay < 0 for delay in value):
+            raise ValueError("attachment_pending_retry_delays_s 中的延迟必须为非负有限数字")
+        return value
 
     @field_validator("url")
     @classmethod
@@ -75,15 +117,10 @@ class QQConfig(Strict):
             validate_loopback_url(value)
         return value
 
-    @field_validator("send_enabled", mode="before")
-    @classmethod
-    def refuse_send(cls, value):
-        if value not in (False, None, "false", "False", 0):
-            raise ValueError("本版本只收不发，没有发送实现；send_enabled 只能为 false")
-        return False
-
     @model_validator(mode="after")
     def unique(self):
+        if self.send_enabled and not any(c.allow_send for c in self.channels):
+            raise ValueError("send_enabled 需要至少一个显式启用 allow_send 的助手渠道")
         ids = [c.channel_id for c in self.channels]
         if len(set(ids)) != len(ids):
             raise ValueError("channels.channel_id 不能重复")

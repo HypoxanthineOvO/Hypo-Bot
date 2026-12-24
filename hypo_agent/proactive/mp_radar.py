@@ -11,10 +11,11 @@ import httpx
 import yaml
 
 from hypo_agent.config.adapter_profile import adapter_settings
-from hypo_agent.config.wechat import WechatConfig
+from hypo_agent.config.adapter_specs import WechatSpec
 from hypo_agent.capability.transports import HttpTransport
 from hypo_agent.ops_notify.deliver import OpsNotifier
 from hypo_agent.schema import AdapterSent, AgentError, TelegramNotifyRequest, new_id
+from .link_thumbnails import first_cover
 from .state import State, stable_key
 from .x_radar import Highlight, format_tg_item
 
@@ -64,7 +65,14 @@ def _expand(cfg, account, conversation, row, published):
     if not (conversation.startswith("gh_") or str(shard).startswith("biz_message_")):
         return
     app = metadata.get("app") or {}
-    for index, item in enumerate(app.get("items") or [app]):
+    if app:
+        items = app.get("items") or [app]
+    else:
+        link = metadata.get("link")
+        if not isinstance(link, dict) or not link:
+            return
+        items = [link]
+    for index, item in enumerate(items):
         if not isinstance(item, dict):
             raise ValueError("invalid article")
         title = (item.get("title") or "").strip()
@@ -73,9 +81,12 @@ def _expand(cfg, account, conversation, row, published):
         if not title or not article or not _matches(cfg, title, summary):
             continue
         key, url = article
+        sources = (item, app, metadata.get("link")) if index == 0 else (item,)
+        cover = first_cover(sources,
+                            ("thumbnailUrl", "thumbnail_url", "thumburl", "cover", "cover_1_1"), url)
         yield dict(article=key, source=stable_key([account, conversation, row["id"], index]),
                    account=account, conversation=conversation, published=published.isoformat(),
-                   title=title, summary=summary, url=url,
+                   title=title, summary=summary, url=url, thumbnail_url=cover,
                    author=(item.get("sourceName") or app.get("sourceName") or conversation)[:120])
 
 
@@ -261,7 +272,7 @@ async def run_mp_radar(snapshot, directory, *, dry_run=False, at=None, transport
         completed, fresh = [], []
         try:
             path = snapshot.adapters.wechat.config_file or directory / "wechat.yaml"
-            bindings = adapter_settings(path, WechatConfig, directory).channels
+            bindings = adapter_settings(path, WechatSpec, directory).channels
         except (ValueError, OSError, yaml.YAMLError):
             bindings = []
             failures.append("wechat_config")
@@ -304,7 +315,9 @@ async def run_mp_radar(snapshot, directory, *, dry_run=False, at=None, transport
         result["matched"] = len(queue)
         if dry_run:
             return dict(result, preview=[_card(item)[1] for item in batch])
-        state.stage_mp(new, completed, at)
+        state.stage_mp(new, completed, at, group_since=(
+            at - timedelta(hours=cfg.max_age_hours) if cfg.feed_into_group_radar else None
+        ))
         if batch:
             try:
                 target = _owner_target(snapshot, directory, cfg)
@@ -326,3 +339,22 @@ async def run_mp_radar(snapshot, directory, *, dry_run=False, at=None, transport
                 else:
                     failures.append("telegram_unconfirmed")
         return result
+
+
+def group_candidates(cfg, at):
+    """Only expose public article fields, rechecking current subscriptions on read."""
+    if not cfg.enabled or not cfg.feed_into_group_radar or not cfg.owner_only:
+        return []
+    posts = []
+    for item in State(cfg.state_db_path).recent_mp_candidates(at - timedelta(hours=cfg.max_age_hours)):
+        rule = cfg.accounts.get(item["account"])
+        place = item["conversation"]
+        if not rule or place not in rule.allow or place in rule.deny or not _matches(cfg, item["title"], item["summary"]):
+            continue
+        author = item["author"] if item["author"] != place else "公众号"
+        posts.append(dict(source="mp", feed_name=author, handle=author, author=author, url=item["url"],
+                          text=item["title"] + "\n" + item["summary"], timestamp=item["published"],
+                          collected_at=item["collected_at"]))
+        if item.get("thumbnail_url"):
+            posts[-1]["thumbnail_url"] = item["thumbnail_url"]
+    return posts

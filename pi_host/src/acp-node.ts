@@ -5,6 +5,7 @@ import type { AcpProvider } from "./acp-providers.ts";
 import { AcpProcessHost, trackAcpProcessHost, untrackAcpProcessHost } from "./acp-process.ts";
 import type { AcpScope, AcpSessionListener, SharedAcpProcess } from "./acp-process.ts";
 import { privateDirectory, writePrivate } from "./files.ts";
+import { classifyInferenceError } from "./sdk.ts";
 import type { CoreTool, NodeKind } from "./core-tools.ts";
 
 export interface AcpEndpointInfo {
@@ -49,6 +50,21 @@ export interface AcpPromptImage {
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const BRIDGE_SCRIPT = join(THIS_DIR, "core-mcp-bridge.ts");
 
+export function detectAcpErrorBanner(text: string): { kind: "auth" | "provider"; message: string } | undefined {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("⚠") || trimmed.length > 1000 || /\n\s*\n/.test(trimmed)) return;
+  const message = trimmed.replace(/^⚠\uFE0F?\s*/, "");
+  if (/^(?:authentication expired\b|unauthenticated\b|permission_denied\b|please (?:log (?:back )?in|sign in)\b|(?:you are )?not (?:logged|signed) in(?:to)?\b|[A-Z_]+\s*\(code 40[13]\):|oauth2:\s*"?invalid_grant"?|invalid_grant\b)/i.test(message)) {
+    return { kind: "auth", message };
+  }
+  if (/^(?:INVALID_ARGUMENT|RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|FAILED_PRECONDITION|ABORTED|UNKNOWN)\s*\(code \d{3}\):/i.test(message)) {
+    return { kind: "provider", message };
+  }
+}
+
+// 登录态属于进程，任一同伴在下一轮启动前都可以清理已失效的那一代。
+const authStaleEpoch = new WeakMap<SharedAcpProcess, number>();
+
 export class AcpNodeSession implements AcpSessionListener {
   private opts: AcpNodeOptions;
   private ownHost?: AcpProcessHost;
@@ -73,6 +89,7 @@ export class AcpNodeSession implements AcpSessionListener {
   private activePromptTouch?: () => void;
   private toolsInFlight = 0;
   private nativeTools = new Set<string>();
+  private bridgeTools = new Set<string>();
   // 本回合是否已有工具执行完：只有工具返回之后模型再无动静，才按短静默期限判断假死。
   private toolReturned = false;
   private lastActivityAt = Date.now();
@@ -111,8 +128,8 @@ export class AcpNodeSession implements AcpSessionListener {
 
   toolFinished(): void {
     this.toolsInFlight = Math.max(0, this.toolsInFlight - 1);
-    // Core 工具经 MCP 桥执行，ACP 未必补发 completed；返回结果后模型应尽快继续。
-    if (!this.toolsInFlight) this.nativeTools.clear();
+    // Core 工具经 MCP 桥执行，ACP 未必补发 completed；仅清理桥接工具记录，避免误清仍在运行的原生工具。
+    if (!this.toolsInFlight) this.bridgeTools.clear();
     this.toolReturned = true;
     this.touchActivity();
   }
@@ -218,6 +235,16 @@ export class AcpNodeSession implements AcpSessionListener {
     });
   }
 
+  private isBridgeToolUpdate(update: Record<string, unknown>): boolean {
+    const raw = typeof update.title === "string" ? update.title : "";
+    if (!raw) return false;
+    if (raw.includes("hypo_core")) return true;
+    return this.opts.tools.some(tool => {
+      const wire = tool.name.replaceAll(".", "__");
+      return raw === wire || raw === tool.name || raw.includes(wire);
+    });
+  }
+
   onUpdate(params: Record<string, unknown>): void {
     this.touchActivity();
     const update = (params.update ?? {}) as Record<string, unknown>;
@@ -232,9 +259,16 @@ export class AcpNodeSession implements AcpSessionListener {
       const status = update.status;
       if (status === "completed" || status === "failed") {
         this.nativeTools.delete(update.toolCallId);
+        this.bridgeTools.delete(update.toolCallId);
         this.toolReturned = true;
+      } else if (kind === "tool_call" || status === "in_progress" || status === "pending") {
+        if (this.bridgeTools.has(update.toolCallId) || this.isBridgeToolUpdate(update)) {
+          this.bridgeTools.add(update.toolCallId);
+          this.nativeTools.delete(update.toolCallId);
+        } else {
+          this.nativeTools.add(update.toolCallId);
+        }
       }
-      else if (kind === "tool_call") this.nativeTools.add(update.toolCallId);
       this.touchActivity();
     }
     if (kind === "tool_call" && this.turnActive && this.opts.maxSteps != null) {
@@ -309,7 +343,7 @@ export class AcpNodeSession implements AcpSessionListener {
       "schedule", "manage_task", "invoke_subagent", "define_subagent", "manage_subagents",
       "run_workflow", "swarm", "send_message", "ask_question", "run_command",
     ];
-    const matcher = kind === "chat" ? "*" : `^(${names.join("|")})$`;
+    const matcher = Boolean(process.env.HYPO_EGRESS_SEAL_PORT) || kind === "chat" ? "*" : `^(${names.join("|")})$`;
     const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} --node-kind ${kind}` +
       ` --media-dir ${JSON.stringify(join(this.opts.dir, "media"))}`;
     const rule = { matcher, hooks: [{ type: "command", command, timeout: 15 }] };
@@ -344,8 +378,9 @@ export class AcpNodeSession implements AcpSessionListener {
           mcpServers,
         }, 25_000);
         this.sessionId = savedSid;
-      } catch {
+      } catch (err) {
         shared.unbind(savedSid, this);
+        if (classifyInferenceError(err) === "upstream_auth") throw err;
         session = undefined;
       }
     }
@@ -402,9 +437,40 @@ export class AcpNodeSession implements AcpSessionListener {
     this.boundEpoch = undefined;
   }
 
+  private clearAuthStale(epoch: number, err: Error): boolean {
+    const shared = this.shared;
+    if (authStaleEpoch.get(shared) !== epoch) return true;
+    if (shared.epoch === epoch && shared.running) {
+      if (this.busy() || shared.otherBusy(this)) return false;
+      shared.kill(err);
+    }
+    authStaleEpoch.delete(shared);
+    return true;
+  }
+
+  private retireAuthStale(err: Error): void {
+    const shared = this.shared;
+    if (!shared.running) return;
+    if (!shared.otherBusy(this)) {
+      authStaleEpoch.delete(shared);
+      shared.kill(err);
+      return;
+    }
+    this.dropSession();
+    const epoch = shared.epoch;
+    if (authStaleEpoch.get(shared) === epoch) return;
+    authStaleEpoch.set(shared, epoch);
+    const retry = () => {
+      if (!this.clearAuthStale(epoch, err)) setTimeout(retry, 1_000).unref();
+    };
+    setTimeout(retry, 1_000).unref();
+  }
+
   async ensureReady(): Promise<void> {
     if (this.disposed) throw new Error("ACP session is disposed");
     const shared = this.shared;
+    const stale = authStaleEpoch.get(shared);
+    if (stale !== undefined) this.clearAuthStale(stale, new Error("ACP authentication expired"));
     if (this.wedgedEpoch !== undefined) {
       if (this.wedgedEpoch === shared.epoch && shared.running) {
         // 共享常驻进程模式下只解绑并重建超时的本会话，绝不杀共享进程影响同伴记忆；独占进程模式允许重启进程。
@@ -427,6 +493,7 @@ export class AcpNodeSession implements AcpSessionListener {
       }, err => {
         this.ready = undefined;
         this.opening = false;
+        if (classifyInferenceError(err) === "upstream_auth") this.retireAuthStale(err);
         this.dropSession();
         throw err;
       });
@@ -454,6 +521,7 @@ export class AcpNodeSession implements AcpSessionListener {
     this.turnSeenToolCalls.clear();
     this.turnHitLimit = false;
     this.nativeTools.clear();
+    this.bridgeTools.clear();
     this.toolReturned = false;
     this.turnActive = true;
     try {
@@ -461,10 +529,22 @@ export class AcpNodeSession implements AcpSessionListener {
         sessionId: this.sessionId,
         prompt: promptBlocks,
       });
-      return { text: this.turnChunks.join(""), hitStepLimit: this.turnHitLimit };
+    } catch (err) {
+      if (classifyInferenceError(err) === "upstream_auth") {
+        this.retireAuthStale(err instanceof Error ? err : new Error(String(err)));
+      }
+      throw err;
     } finally {
       this.turnActive = false;
     }
+    const reply = this.turnChunks.join("");
+    const banner = detectAcpErrorBanner(reply);
+    if (banner) {
+      const err = new Error((banner.kind === "auth" ? "ACP authentication error: " : "ACP provider error: ") + banner.message);
+      if (banner.kind === "auth") this.retireAuthStale(err);
+      throw err;
+    }
+    return { text: reply, hitStepLimit: this.turnHitLimit };
   }
 
   async abort(): Promise<void> {

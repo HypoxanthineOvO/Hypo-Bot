@@ -70,7 +70,7 @@ def test_oversized_requests_refused_before_transport(ctx):
 
 
 @pytest.mark.parametrize("gemini_primary", [False, True])
-def test_gemini_keeps_large_redacted_text_and_history_with_bounded_legacy_projection(ctx, gemini_primary):
+def test_gemini_bounds_large_redacted_text_and_history_with_bounded_legacy_projection(ctx, gemini_primary):
     cfg = ctx.config.current.judges
     cfg.model = "gemini-decision-1"
     cfg.context_fields = ["history"]
@@ -89,13 +89,27 @@ def test_gemini_keeps_large_redacted_text_and_history_with_bounded_legacy_projec
     batch = BatchJudgeContext(original, messages, history=history)
     plan = build_batch_questions(batch, cfg).matter
     _, gemini = build_request(plan.ids, plan.inputs, cfg, gemini=True)
-    assert len(gemini) > MAX_REQUEST_BYTES and secret.encode() not in gemini
+    assert secret.encode() not in gemini
     public = json.loads(json.loads(gemini)["input"])
-    assert public["text"] == original.replace(secret, "[邮箱]")
-    assert earlier.replace(secret, "[邮箱]") in public["history"]
+    assert len(public["text"]) <= 8000 and public["text"].startswith("起始 [邮箱]")
+    assert "[已截断" in public["text"]
+    assert "前文 [邮箱]" in public["history"] and "[已截断" in public["history"]
+    assert len(public["history"].split("：")[-1]) <= 2000
 
     _, legacy = build_request(plan.ids, plan.inputs, cfg)
     public = json.loads(json.loads(legacy)["input"])
     assert len(legacy) <= MAX_REQUEST_BYTES and secret.encode() not in legacy
     assert len(public["text"]) <= TEXT_CHARS and "[已截断" in public["text"]
     assert len(public["history"]) <= HISTORY_CHARS and "[已截断" in public["history"]
+
+
+def test_gemini_history_prefers_recent_messages_within_total_budget(ctx):
+    cfg = ctx.config.current.judges
+    cfg.implementation = "gemini_decisions"
+    cfg.context_fields = ["history"]
+    cfg.history_limit = 20
+    history = tuple(MessageContext(f"记录{i} " + "史" * 3000) for i in range(20))
+    batch = BatchJudgeContext("本批", (MessageContext("本批"),), history=history)
+    result = build_batch_questions(batch, cfg).matter.inputs["history"]
+    assert len(result) <= 12000 and "记录19 " in result and "记录0 " not in result
+    assert "已显示" in result and "已截断" in result

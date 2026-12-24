@@ -70,34 +70,37 @@ class Content(Model):
 
 StickerId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80,
                                               pattern=r"^[a-zA-Z0-9_.-]+$")]
-WeChatStickerId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
+RemoteStickerId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
+WeChatStickerId = RemoteStickerId
 
 
 class SavedStickerSource(Model):
     kind: Literal["saved"]
-    stickerId: WeChatStickerId
+    stickerId: RemoteStickerId
 
 
 class PackStickerSource(Model):
     kind: Literal["pack"]
-    packId: WeChatStickerId
-    stickerId: WeChatStickerId
+    packId: RemoteStickerId
+    stickerId: RemoteStickerId
 
 
 StickerSource = Annotated[SavedStickerSource | PackStickerSource, Field(discriminator="kind")]
 
 
-WeChatId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
+PeerId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
+WeChatId = PeerId
 
 
 class MentionOptions(Model):
     model_config = ConfigDict(populate_by_name=True)
-    user_ids: list[WeChatId] | None = Field(None, alias="userIds")
+    user_ids: list[PeerId] | None = Field(None, alias="userIds")
     all: bool | None = None
     positions: list | None = None
 
 
-WeChatMentions = Annotated[list[WeChatId], Field(min_length=1)] | MentionOptions
+Mentions = Annotated[list[PeerId], Field(min_length=1)] | MentionOptions
+WeChatMentions = Mentions
 
 
 class LinkCard(Model):
@@ -124,11 +127,11 @@ class MusicCard(Model):
 
 
 class ContactCard(Model):
-    contact_id: WeChatId
+    contact_id: PeerId
 
 
 class Pat(Model):
-    user_id: WeChatId
+    user_id: PeerId
     reference_message_id: str | None = None
 
 
@@ -150,7 +153,7 @@ class SendOptions(Model):
     contact_card: ContactCard | None = Field(None, exclude_if=lambda v: v is None)
     pat: Pat | None = Field(None, exclude_if=lambda v: v is None)
     group_note: GroupNote | None = Field(None, exclude_if=lambda v: v is None)
-    as_voice: bool = Field(False, exclude_if=lambda v: not v, description="音频默认按文件发送，设为 true 转微信语音")
+    as_voice: bool = Field(False, exclude_if=lambda v: not v, description="音频默认按文件发送，设为 true 按原生语音发送")
     as_group: bool = Field(False, exclude_if=lambda v: not v, description="连续 2–99 个图片或视频成组发送")
     video_quality: Literal["normal", "original"] | None = Field(None, exclude_if=lambda v: v is None)
     thumbnail_path: str | None = Field(None, exclude_if=lambda v: v is None, description="视频封面的本机文件路径")
@@ -165,30 +168,32 @@ class SendOptions(Model):
         return self
 
 
-class WeChatMessageRef(Model):
-    messageId: WeChatId | None = Field(default=None, exclude_if=lambda value: value is None)
-    serverId: WeChatId | None = Field(default=None, exclude_if=lambda value: value is None)
+class MessageRef(Model):
+    messageId: PeerId | None = Field(default=None, exclude_if=lambda value: value is None)
+    serverId: PeerId | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def require_id(self):
         if not self.messageId and not self.serverId:
-            raise ValueError("微信引用缺少原消息编号")
+            raise ValueError("引用缺少原消息编号")
         return self
 
 
-WeChatReply = WeChatId | WeChatMessageRef
+WeChatMessageRef = MessageRef
+ReplyRef = PeerId | MessageRef
+WeChatReply = ReplyRef
 
 
 class SendContent(SendOptions, Content):
     # 工具只接受顶层参数。内部随首个文字段保存，让延迟发送与重放也能恢复原引用。
-    reply_to: SkipJsonSchema[WeChatReply | None] = Field(default=None, exclude_if=lambda value: value is None)
-    mentions: SkipJsonSchema[WeChatMentions | None] = Field(default=None, exclude_if=lambda value: value is None)
+    reply_to: SkipJsonSchema[ReplyRef | None] = Field(default=None, exclude_if=lambda value: value is None)
+    mentions: SkipJsonSchema[Mentions | None] = Field(default=None, exclude_if=lambda value: value is None)
     local_path: str | None = Field(default=None, min_length=1,
         description="本机文件路径，用于 file 或 sticker，核心会自动登记附件。表情须使用绝对路径。")
     as_file: bool = Field(default=False, exclude_if=lambda value: not value,
-        description="微信图片和视频默认原生发送，设为 true 按普通文件发送。图片单边上限 32768 像素。")
+        description="图片和视频默认原生发送，设为 true 按普通文件发送。")
     image_quality: Literal["original", "standard"] | None = Field(default=None, exclude_if=lambda value: value is None,
-        description="微信图片默认发送原图，as_file=true 时忽略。")
+        description="图片默认发送原图，as_file=true 时忽略。")
     sticker_id: StickerId | None = Field(default=None, exclude_if=lambda value: value is None)
     source: StickerSource | None = Field(default=None, exclude_if=lambda value: value is None)
 

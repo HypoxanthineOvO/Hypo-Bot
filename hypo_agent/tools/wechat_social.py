@@ -3,8 +3,8 @@ from contextlib import ExitStack
 
 from pydantic import ValidationError
 
-from hypo_agent.shared.attachments import register_content
 from hypo_agent.schema import AgentError, Capability, CapabilityCallResult, RawContent, Transport
+from hypo_agent.shared.attachments import register_content
 from hypo_agent.shared.wechat_social import MODELS, Search
 from hypo_agent.shared.wechat_moments import ListMoments, Moments, Post
 from .attachments import authorize_file_ref

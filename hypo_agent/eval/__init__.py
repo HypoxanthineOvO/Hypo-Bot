@@ -23,6 +23,8 @@ def configure_parser(parser):
     run.add_argument("--baseline", type=Path, help="上一轮 run.json")
     run.add_argument("--bindings", type=Path, help="场景别名映射 YAML")
     run.add_argument("--backend", choices=("real", "fake"), default="real")
+    run.add_argument("--allow-agy-acp", action="store_true",
+                     help="允许保留 pi_agy_binary 仅供 models.* 中的 agy-acp/ 对话模型使用")
     run.add_argument("--scenarios", type=Path, default=resource("eval/l2/scenarios", "eval/l2/scenarios"))
 
 

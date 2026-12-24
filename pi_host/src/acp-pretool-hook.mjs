@@ -13,6 +13,15 @@ function deniedReason({ name, args }) {
     return "禁止使用 agy 内置子代理工具。耗时排查或后台执行请调用 Core MCP 工具 worker.spawn。";
   if (name === "ask_question")
     return "禁止使用 agy 终端交互弹窗 ask_question。向用户提问或请示请调用 Core MCP 工具 outbox.send 或 ask.owner。";
+  if (process.env.HYPO_EGRESS_SEAL_PORT) {
+    if (typeof name === "string" && /^mcp_hypo_core(?:_|$)/i.test(name)) return;
+    if (name === "call_mcp_tool") {
+      const server = String(args?.ServerName ?? "").replace(/^"|"$/g, "");
+      if (/^hypo_core(?:_|$)/i.test(server)) return;
+    }
+    if (["finish", "update_focus", "update_steps"].includes(name)) return;
+    return "L2 评测封口模式已启用（HYPO_EGRESS_SEAL_PORT），所有节点一律仅放行 Core MCP 工具，禁止调用宿主机原生工具。";
+  }
   if (option("--node-kind") === "chat") {
     if (typeof name === "string" && /^mcp_hypo_core(?:_|$)/i.test(name)) return;
     if (name === "call_mcp_tool") {

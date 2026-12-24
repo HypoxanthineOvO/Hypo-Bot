@@ -5,13 +5,20 @@ from typing import Literal
 
 from pydantic import Field, ValidationError, model_validator
 
-from hypo_agent.outbound.transport import AdapterFailure
+from hypo_agent.shared.adapter_transport import AdapterFailure, adapter_call
+from hypo_agent.shared.attachments import sticker_origin
+from hypo_agent.shared.channels import attachment_adapter, wechat_channel
 from hypo_agent.runtime.context_inject import requester_trust
 from hypo_agent.schema import AgentError, Capability, CapabilityCallResult, Model, StickerId, Transport
 from . import safe_description
 from .catalog import FileSource, Sticker
 from .embeddings import keyword_score, search_terms
 from .settings import allowed, place_routes
+
+
+def _is_primary_director(node) -> bool:
+    from hypo_agent.nodes import is_lane
+    return node.kind == "director" and not is_lane(node)
 
 
 class CloudArgs(Model):
@@ -90,18 +97,19 @@ CAPABILITIES = {
 }
 
 
-async def cloud(ctx, node, delivery, args, owner, catalog, settings, effect_id):
-    from hypo_agent.shared.attachments import sticker_origin
-
-    channel = ctx.tools.wechat.wechat_channel(ctx, args.channel_id)
+async def cloud(ctx, node, delivery, args, owner, catalog, settings, effect_id, *,
+                refetch_fn=None, channel_for_fn=None, visible_message_fn=None):
+    channel = wechat_channel(ctx, args.channel_id)
     body = dict(action=args.action, key=effect_id)
     if args.action == "save" and args.evt_id:
         event = ctx.store.events.require(args.evt_id)
-        ctx.tools.wechat.channel_for(ctx, event.channel_id)
+        if channel_for_fn is None or refetch_fn is None or visible_message_fn is None:
+            raise AgentError("internal", "缺少表情原件查询依赖")
+        channel_for_fn(ctx, event.channel_id)
         if event.dedup_key.startswith(f"{event.channel_id}:attachment-update:") or not event.metadata.get("sticker_origins"):
-            fetched = await ctx.tools.wechat.refetch(ctx, node, delivery, {"evt_id": event.id}, adapter="wechat")
+            fetched = await refetch_fn(ctx, node, delivery, {"evt_id": event.id}, adapter="wechat")
             event = ctx.store.events.require(fetched.data["evt_id"])
-        route, _, _ = ctx.tools.wechat.visible_message(ctx, node, delivery, event.id, None)
+        route, _, _ = visible_message_fn(ctx, node, delivery, event.id, None)
         refs = [(ref, origin) for ref in ctx.store.files.list(origin=event.id, limit=None)
                 if (origin := sticker_origin(event, ref))]
         if len(refs) != 1:
@@ -127,43 +135,44 @@ async def cloud(ctx, node, delivery, args, owner, catalog, settings, effect_id):
                 caps = await ctx.outbound.adapter_capabilities(channel)
             except AdapterFailure as exc:
                 raise AgentError(exc.error.code, exc.error.message, exc.error.retryable) from exc
-            if not allowed(entry, ctx.stickers.send_scopes(route, settings, caps), settings):
+            if not allowed(entry, ctx.stickers.send_scopes(route, settings, caps), settings, pairs=ctx.stickers.pairs()):
                 raise AgentError("forbidden", "该表情的使用范围不包含此会话")
         path, _ = catalog.checked_file(entry)
         body.update(path=str(path), origin_account=entry.origin_account,
                     origin_message_id=entry.origin_message_id, origin_asset_id=entry.origin_asset_id)
     elif args.action in ("move", "remove"):
         body.update(sticker_id=args.sticker_id, after_id=args.after_id)
-    data = await ctx.tools.wechat.adapter_call(ctx, channel, "POST", "/v1/wechat/stickers/cloud", body)
+    data = await adapter_call(ctx, channel, "POST", "/v1/wechat/stickers/cloud", body)
     return CapabilityCallResult(status="ok", data=data)
 
 
-async def call(ctx, node, delivery, name, arguments, *, effect_id=None):
+async def call(ctx, node, delivery, name, arguments, *, effect_id=None,
+               refetch_fn=None, channel_for_fn=None, visible_message_fn=None):
     owner = requester_trust(ctx, delivery) == "owner"
     settings = ctx.stickers.settings()
     catalog = ctx.stickers.catalog(settings)
     try:
         if name == "stickers.cloud":
             return await cloud(ctx, node, delivery, CloudArgs.model_validate(arguments), owner,
-                               catalog, settings, effect_id)
+                               catalog, settings, effect_id, refetch_fn=refetch_fn,
+                               channel_for_fn=channel_for_fn, visible_message_fn=visible_message_fn)
         if name == "stickers.list":
             args = ListArgs.model_validate(arguments)
             route = delivery.reply_place
             private_owner = owner and node.kind == "director" and route and ctx.is_owner_place(route)
             target = None
+            pairs = ctx.stickers.pairs()
             if args.scope and args.scope.partition(":")[2].strip():
                 channel = ctx.stickers.channel(args.scope)
-                if channel and ctx.tools.wechat.attachment_adapter(channel, ctx) == "wechat":
-                    if ctx.tools.wechat.is_primary_director(node):
+                if channel and attachment_adapter(channel, ctx) == "wechat":
+                    if _is_primary_director(node):
                         target = args.scope
-                    elif route and args.scope in place_routes(route):
+                    elif route and args.scope in place_routes(route, pairs=pairs):
                         target = route
                     elif route:
                         ctx.stickers.send_scopes(route, settings)
                         return CapabilityCallResult(status="ok", data={"total": 0, "returned": 0, "stickers": []})
             route = target or route
-            if route:
-                ctx.stickers.claim(delivery.trace_id, route)
             if private_owner and not target:
                 entries = (await asyncio.to_thread(catalog.read)).stickers
                 entries = [s for s in entries if not s.needs_owner_note and safe_description(s)]

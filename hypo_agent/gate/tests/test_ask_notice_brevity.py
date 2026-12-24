@@ -9,7 +9,7 @@ def test_question_keeps_every_sub_question_and_its_background():
             "（第三条因微信瞬时不可用回退到了 TG）。怎么修？")
     assert _short_question(long) == long
     longer = ("刚拉我进「既不产业也不实践讨论群」，群里朱昊骋和杨超的账号我直接并入档案行吗？"
-              "这个群允许我发言吗，按什么用途和语气？另外小林的身份关系方便补进档案吗？")
+              "这个群允许我发言吗，按什么用途和语气？另外尹一帆的身份关系方便补进档案吗？")
     assert _short_question(longer) == longer
     assert _short_question("今晚要交的大纲，\n  按现有骨架定稿可以吗？") == "今晚要交的大纲， 按现有骨架定稿可以吗？"
 

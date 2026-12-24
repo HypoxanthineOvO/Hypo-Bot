@@ -25,6 +25,8 @@ FOREGROUND_DEADLINE_S = 95.0
 # 会话回合最多等这么久拿发送结果；之后发送在后台继续跑完，回合先拿到 unknown。
 FOREGROUND_WAIT_S = 12.0
 FOREGROUND_FILE_WAIT_S = 20.0
+INLINE_STICKER_TIMEOUT_S = 8.0
+INLINE_STICKER_AFTER_TIMEOUT_S = 20.0
 TERMINAL_STATUSES = ("sent", "failed", "blocked", "dry_run")
 log = logging.getLogger(__name__)
 # 发给本人的失败原因只用大白话；适配器原始报错留在发送记录里。
@@ -64,13 +66,16 @@ def _target_key(route, topic=None):
     return route, topic
 
 
-def plain_send_failure(error):
+def plain_send_failure(error, *, channel_name: str | None = None):
     message = error.message or ""
+    label = (channel_name or "").strip() or "渠道"
     if error.code == "unauthorized" or any(x in message.lower() for x in ("auth_required", "logged_out", "登录已失效")):
-        return "微信登录失效了，需要重新扫码" if "微信" in message or "auth_required" in message.lower() else "渠道登录失效了"
+        if "auth_required" in message.lower() or "logged_out" in message.lower():
+            return f"{label}登录失效了，需要重新登录"
+        return f"{label}登录失效了"
     if "确认未发送" in message:
-        return "微信没确认送达" if "微信" in message else "渠道确认没发出去"
-    return PLAIN_SEND_REASONS.get(error.code, "渠道暂时连不上")
+        return f"{label}没确认送达"
+    return PLAIN_SEND_REASONS.get(error.code, f"{label}暂时连不上")
 
 
 class SendEngine(SendRecords):
@@ -234,7 +239,9 @@ class SendEngine(SendRecords):
                 person = ctx.store.persons.get(request.target.person_id)
                 if person and not opaque_place_title(person.name, person.id):
                     target_name = clean_chat_text(ctx, person.name)
-            reason = plain_send_failure(error)
+            ch_id, _, ch_obj = channel_for(ctx, route) if route else ("", "", None)
+            channel_label = (getattr(ch_obj, "title", None) or ch_id or None) if ch_obj else None
+            reason = plain_send_failure(error, channel_name=channel_label)
             whom = f"发给「{target_name}」的" if target_name else "有条"
             if error.message == UNKNOWN_QUERY_TIMEOUT:
                 message = f"刚才{whom}消息过了 6 小时还没确认送到（可能其实已经到了），我不再查了，你方便时看一眼。"
@@ -262,6 +269,18 @@ class SendEngine(SendRecords):
                 snapshot.update(degraded=True, fallback_from=list(fallback_from))
             self.save_detail_snapshot(request, snapshot)
             self.record(request, "登记发送", phase="intent")
+
+    def _report_failover_error(self, channel_id: str, error: Error) -> None:
+        message = (error.message or "").lower()
+        is_breaker = "circuit_open" in message or "kick_breaker" in message
+        if not is_breaker:
+            if error.code not in ("unavailable", "unauthorized"):
+                return
+            if any(marker in message for marker in ("needs_review", "pending", "查询结果缺少消息编号", "发送结果尚未确认")):
+                return
+        report = getattr(getattr(self.ctx, "switchboard", None), "report_primary_failure", None)
+        if callable(report):
+            report(channel_id, error.code, detail=error.message or "")
 
     def cached_can_send(self, channel):
         cached = self._capabilities.get((channel.id, channel.endpoint))
@@ -364,6 +383,7 @@ class SendEngine(SendRecords):
             return True
         except AdapterFailure as exc:
             self._capabilities.pop((channel.id, channel.endpoint), None)
+            self._report_failover_error(channel.id, exc.error)
             # A retryable conflict means the adapter owns a partially delivered
             # batch. Resume that snd_id only. An uncertain part must keep polling.
             if (exc.error.code == "duplicate" and exc.error.retryable and not ack and allow_replay
@@ -403,7 +423,7 @@ class SendEngine(SendRecords):
         with self.ctx.store.transaction():
             if overdue and review:
                 if not (state and state.get("review_overdue")):
-                    self.ctx.log(request.trace_id, "A4", "error", "微信复核超过 6 小时，继续按原编号查询",
+                    self.ctx.log(request.trace_id, "A4", "error", "发送复核超过 6 小时，继续按原编号查询",
                                  outcome="failed", refs={"snd_id": request.id}, detail={"reason": "review_overdue"})
                 next_state["review_overdue"] = True
             if not logged_intent and changed:
@@ -434,6 +454,45 @@ class SendEngine(SendRecords):
                     request.trace_id, "E5", "gate", "演习模式，只记录不发送",
                     refs={"snd_id": request.id}))
         return None
+
+    def _confirmed_send(self, request, result, *, console=False):
+        request.status, request.channel_message_id = "sent", result.channel_message_id
+        request.last_error = None
+        response = None if console else result.model_dump(mode="json", exclude_none=True)
+        return self.record(request, "消息已发送", phase="result", adapter_response=response)
+
+    async def _post_stickers(self, parent, route, channel, caps, parts, position, deadline):
+        """One independent attempt under the parent's target lock. Never retry a late reaction."""
+        child = self.ctx.stickers.child_request(parent, parts, position)
+        async with self.locks.setdefault(child.id, asyncio.Lock()):
+            if self.ctx.store.sends.get(child.id):
+                return
+            try:
+                timeout_limit = INLINE_STICKER_TIMEOUT_S if position == "before" else INLINE_STICKER_AFTER_TIMEOUT_S
+                budget = min(timeout_limit, deadline - asyncio.get_running_loop().time() - 1)
+                if budget <= 0:
+                    return
+                async with asyncio.timeout(budget):
+                    approved = await self.ctx.gate.approve_inline_sticker(child)
+                    if approved.id != child.id or approved.status != "approved":
+                        return
+                    child = approved
+                    if self.ctx.gate.cancel_stale_send(child, before_post=True) or self.dry_run(child, route):
+                        return
+                    self.intent(child, route)
+                    body = prepare(self.ctx, child, route, caps)
+                    with self.ctx.store.transaction():
+                        self.capture_payload(child, route, body)
+                        self.record(child, "调用适配器", phase="attempt")
+                    result = await call(self.ctx, channel, "POST", "/v1/send", AdapterSent,
+                                        body.model_dump(mode="json", exclude_none=True), timeout_cap=budget)
+                self._confirmed_send(child, result)
+                return True
+            except Exception as exc:
+                error = (exc.error if isinstance(exc, (AgentError, AdapterFailure)) else
+                         Error(code="timeout" if isinstance(exc, TimeoutError) else "unavailable",
+                               message=f"自动表情未确认，跳过重发（{type(exc).__name__}）"))
+                await self.failed(child, error)
 
     async def drive(self, request, routes, *, replay=False, timeout=FOREGROUND_DEADLINE_S):
         loop = asyncio.get_running_loop()
@@ -482,8 +541,7 @@ class SendEngine(SendRecords):
                         return dry_run
                     if self.ctx.gate.cancel_stale_send(request, before_post=True):
                         return request
-                    auto_sticker = self.ctx.stickers.legacy_auto_part(request, route)
-                    body = prepare(self.ctx, request, route, caps, replay=replay, auto_sticker=auto_sticker)
+                    body = prepare(self.ctx, request, route, caps, replay=replay)
                     files = sum(part.type in ("file", "sticker") for part in body.content)
                     post_budget = send_timeout_for(files)
                     wire = body.model_dump(mode="json", exclude={"topic"} if body.topic is None else set())
@@ -494,6 +552,15 @@ class SendEngine(SendRecords):
                             return request
                         if dry_run := self.dry_run(request, route):
                             return dry_run
+                        plan = await self.ctx.stickers.inline_plan(
+                            request, route, caps, replay=replay, remaining=deadline - loop.time())
+                        images = self.ctx.stickers.selected_parts(plan) if plan else []
+                        if images and plan["before"]:
+                            delivered = await self._post_stickers(request, route, channel, caps, images[:1],
+                                                                  "before", deadline)
+                            images = images[1:] if delivered else []
+                        if self.ctx.gate.cancel_stale_send(request, before_post=True):
+                            return request
                         if replay_budget:
                             if deadline - loop.time() < replay_budget:
                                 return await self._defer_replay(request, deadline)
@@ -509,15 +576,17 @@ class SendEngine(SendRecords):
                         replay_budget = 0.0
                         result = await call(self.ctx, channel, "POST", "/v1/send", AdapterSent, wire,
                                             timeout_cap=remaining)
-                request.status, request.channel_message_id = "sent", result.channel_message_id
-                request.last_error = None
-                response = None if channel_id == "console" else result.model_dump(mode="json", exclude_none=True)
-                return self.record(request, "消息已发送", phase="result", adapter_response=response)
+                        sent = self._confirmed_send(request, result)
+                        if images:
+                            await self._post_stickers(request, route, channel, caps, images, "after", deadline)
+                        return sent
+                return self._confirmed_send(request, result, console=True)
             except PayloadFailure as exc:
                 return await self.failed(request, exc.error, adapter_response=exc.response, deadline=deadline)
             except AdapterFailure as exc:
                 if channel is not None:
                     self._capabilities.pop((channel.id, channel.endpoint), None)
+                    self._report_failover_error(channel.id, exc.error)
                 if replay_budget:
                     if deadline - loop.time() < replay_budget:
                         return await self._defer_replay(request, deadline)

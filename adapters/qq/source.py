@@ -1,6 +1,4 @@
-"""只读的 Hypo-QQ 客户端。
-
-仅允许读取和指定账号的只读目标解析。"""
+"""Hypo-QQ 采集和助手发送使用相互隔离的传输层。"""
 import json
 import logging
 import re
@@ -172,6 +170,70 @@ class HypoQQSource:
             if not cursor or str(cursor) in seen:
                 return
             seen.add(str(cursor))
+
+    async def aclose(self):
+        await self.http.aclose()
+
+
+class SendOnlyTransport(httpx.AsyncBaseTransport):
+    """发送凭据只能访问同一回环服务和绑定账号的写接口。"""
+    def __init__(self, url, account, inner=None):
+        validate_loopback_url(url)
+        self.origin = httpx.URL(url)
+        self.prefix = f"/v1/accounts/{account}/"
+        self.inner = inner or httpx.AsyncHTTPTransport(trust_env=False)
+
+    async def handle_async_request(self, request):
+        url = request.url
+        path = url.path
+        allowed = False
+        if (url.scheme, url.host, url.port) == (self.origin.scheme, self.origin.host, self.origin.port):
+            if request.method == "GET":
+                allowed = re.fullmatch(r"/v1/send-tasks/[^/]+", path)
+            elif request.method == "POST" and path.startswith(self.prefix):
+                resource = path[len(self.prefix):]
+                allowed = (resource == "send-tasks" and request.headers.get("Idempotency-Key")
+                           or re.fullmatch(r"messages/[^/]+/recall|groups/[0-9]+/messages/[0-9]+/reaction", resource))
+        if not allowed:
+            raise AgentError("forbidden", "QQ 发送端只允许已绑定助手账号的发送、查询、撤回和表态")
+        return await self.inner.handle_async_request(request)
+
+    async def aclose(self):
+        await self.inner.aclose()
+
+
+class HypoQQSendClient:
+    def __init__(self, url, channel, binding, timeout=10.0, transport=None, *, read_token=None):
+        from pathlib import Path
+
+        if (channel.seen_from != "assistant" or not channel.enabled or channel.id != binding.channel_id
+                or not binding.allow_send or binding.account == "qq-local" or channel.id == "qq_owner"):
+            raise ValueError("只允许已授权的助手渠道创建发送端")
+        self.prefix = f"/v1/accounts/{path_id(binding.account)}"
+        token = Path(binding.send_token_file).expanduser().read_text().strip()
+        if not token or token == read_token:
+            raise ValueError("QQ 发送令牌不能为空或与采集令牌相同")
+        self.http = httpx.AsyncClient(base_url=url, timeout=timeout, trust_env=False, follow_redirects=False,
+            headers={"Authorization": f"Bearer {token}"}, transport=SendOnlyTransport(url, binding.account, transport))
+
+    async def create(self, payload, key):
+        timeout = httpx.Timeout(self.http.timeout)
+        if payload.get("path") and timeout.read is not None:
+            # Hypo-QQ 在返回任务前同步拷贝文件并计算摘要。
+            timeout.read = max(timeout.read, 60.0)
+        return await self.http.post(f"{self.prefix}/send-tasks", json=payload,
+                                    headers={"Idempotency-Key": key}, timeout=timeout)
+
+    async def task(self, task_id):
+        return await self.http.get(f"/v1/send-tasks/{path_id(task_id)}")
+
+    async def recall(self, message_id):
+        return await self.http.post(f"{self.prefix}/messages/{path_id(message_id)}/recall")
+
+    async def reaction(self, group_id, message_seq, payload):
+        return await self.http.post(
+            f"{self.prefix}/groups/{path_id(str(group_id))}/messages/{path_id(str(message_seq))}/reaction",
+            json=payload)
 
     async def aclose(self):
         await self.http.aclose()

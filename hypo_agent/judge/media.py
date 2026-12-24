@@ -3,6 +3,7 @@ import base64
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from io import BytesIO
 import json
 import logging
 import os
@@ -10,12 +11,27 @@ from pathlib import Path
 import re
 import stat
 
-from hypo_agent.shared.media import image_mime
+from hypo_agent.shared.media import (
+    DEFAULT_PREVIEW_MAX_PIXELS,
+    DEFAULT_PREVIEW_MIN_SHORT_EDGE,
+    compute_preview_size,
+    image_mime,
+    preview_size_notice,
+)
+
+try:
+    from PIL import Image, ImageOps, UnidentifiedImageError
+except ImportError:
+    Image = None
 
 log = logging.getLogger(__name__)
 GEMINI_REQUEST_BYTES = 100_000_000
 GEMINI_PDF_BYTES = 50_000_000
 GEMINI_MEDIA_COUNT = 6
+IMAGE_EDGE = 1568
+IMAGE_BYTES = 2_000_000
+IMAGE_MAX_PIXELS = DEFAULT_PREVIEW_MAX_PIXELS
+IMAGE_MIN_SHORT_EDGE = DEFAULT_PREVIEW_MIN_SHORT_EDGE
 
 _LABELS = {"image": "图片", "audio": "音频", "video": "视频", "document": "PDF"}
 _RAW_AUDIO = {"l16": "audio/l16", "alaw": "audio/alaw", "mulaw": "audio/mulaw", "ulaw": "audio/mulaw"}
@@ -178,6 +194,88 @@ def can_inline_audio(attachments):
     return total < GEMINI_REQUEST_BYTES
 
 
+def normalize_image_with_meta(data, mime):
+    """Proportionally scale an image without cropping and return ``(bytes, mime, meta)``."""
+    if Image is None:
+        return data, mime, None
+    try:
+        source = Image.open(BytesIO(data))
+    except UnidentifiedImageError:
+        # Gemini accepts HEIF containers even when this Pillow build lacks a decoder.
+        if mime in ("image/heic", "image/heif") and 0 < len(data) <= IMAGE_BYTES:
+            return data, mime, None
+        raise
+    with source as image:
+        if image.format == "PNG" and image.info.get("default_image"):
+            image.seek(1)  # APNG may have a separate poster before its first frame.
+        image.load()
+        exif_orientation = image.getexif().get(0x0112, 1)
+        orig_w, orig_h = (image.height, image.width) if exif_orientation in (5, 6, 7, 8) else image.size
+        target_w, target_h, aspect_protected = compute_preview_size(
+            orig_w,
+            orig_h,
+            max_edge=IMAGE_EDGE,
+            max_pixels=IMAGE_MAX_PIXELS,
+            min_short_edge=IMAGE_MIN_SHORT_EDGE,
+        )
+        if (image.format in ("JPEG", "PNG", "WEBP") and not getattr(image, "is_animated", False)
+                and exif_orientation == 1
+                and (target_w, target_h) == image.size
+                and len(data) <= IMAGE_BYTES):
+            return data, Image.MIME[image.format], {
+                "original_width": orig_w,
+                "original_height": orig_h,
+                "preview_width": orig_w,
+                "preview_height": orig_h,
+                "scaled": False,
+                "aspect_protected": False,
+            }
+        original_format = image.format
+        ImageOps.exif_transpose(image, in_place=True)
+        if image.size != (target_w, target_h):
+            image = image.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        frame = image.convert("RGBA")
+        if original_format == "PNG" or (len(data) <= IMAGE_BYTES and original_format != "JPEG"):
+            output = BytesIO()
+            frame.save(output, "PNG")
+            if output.tell() <= IMAGE_BYTES:
+                return output.getvalue(), "image/png", {
+                    "original_width": orig_w,
+                    "original_height": orig_h,
+                    "preview_width": frame.width,
+                    "preview_height": frame.height,
+                    "scaled": frame.size != (orig_w, orig_h),
+                    "aspect_protected": aspect_protected,
+                }
+        rgb = Image.new("RGB", frame.size, "white")
+        rgb.paste(frame, mask=frame.getchannel("A"))
+        while True:
+            for quality in (90, 80, 70, 60):
+                output = BytesIO()
+                rgb.save(output, "JPEG", quality=quality)
+                if output.tell() <= IMAGE_BYTES:
+                    return output.getvalue(), "image/jpeg", {
+                        "original_width": orig_w,
+                        "original_height": orig_h,
+                        "preview_width": rgb.width,
+                        "preview_height": rgb.height,
+                        "scaled": rgb.size != (orig_w, orig_h),
+                        "aspect_protected": aspect_protected,
+                    }
+            if max(rgb.size) == 1:
+                raise ValueError("JPEG exceeds image byte budget")
+            new_w = max(1, rgb.width * 3 // 4)
+            new_h = max(1, rgb.height * 3 // 4)
+            if (new_w, new_h) == rgb.size:
+                new_w, new_h = max(1, rgb.width - 1), max(1, rgb.height - 1)
+            rgb = rgb.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+
+def _normalize_image(data, mime):
+    encoded, out_mime, _ = normalize_image_with_meta(data, mime)
+    return encoded, out_mime
+
+
 def _load_blocks(item, remaining, *, count_limited):
     att = item.attachment
     identifier = att.file_id or "未登记"
@@ -210,6 +308,28 @@ def _load_blocks(item, remaining, *, count_limited):
     except OSError as exc:
         log.warning("Gemini Decisions 附件读取失败（file_id=%s，原因=%s）", identifier, exc.strerror)
         return None
+    if kind == "image":
+        try:
+            data, block["mime_type"], meta = normalize_image_with_meta(data, mime)
+        except Exception as exc:
+            # Pillow plugins raise different exceptions for corrupt container/frame data.
+            log.warning("Gemini Decisions 跳过无法解码的图片（file_id=%s，原因=%s）", identifier, type(exc).__name__)
+            return None
+        if meta is not None:
+            notice = preview_size_notice(
+                meta["original_width"],
+                meta["original_height"],
+                meta["preview_width"],
+                meta["preview_height"],
+                aspect_protected=meta["aspect_protected"],
+                file_id=att.file_id,
+                include_tool_hint=False,
+            )
+            label = {"type": "text", "text": f"\n[{item.attribution}发送的图片（{notice}）]"}
+        cost = len(json_bytes(label)) + len(json_bytes(block)) + 2 + _base64_size(len(data))
+        if cost > remaining:
+            log.warning("Gemini Decisions 转换后附件超出请求总上限的剩余额度（file_id=%s）", identifier)
+            return None
     block["data"] = base64.b64encode(data).decode("ascii")
     return label, block, cost
 

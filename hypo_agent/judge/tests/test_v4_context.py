@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import yaml
@@ -20,7 +20,7 @@ def test_time_roles_and_batch_rules_are_independent():
     text = "先约时间\n五点行吗"
     ctx = BatchJudgeContext(text, messages, place_kind="group", last_message_at=times[1], evaluated_at=times[2])
     result = build_batch_questions(ctx, cfg).matter.inputs
-    assert result["text"] == "11-18 周三 15:01 园丁：先约时间\n11-18 周三 15:02 本人：五点行吗"
+    assert result["text"] == "11-18 周三 15:01 24h前 园丁：先约时间\n11-18 周三 15:02 24h前 本人：五点行吗"
     assert result["last_message_at"] == "2026-11-18T15:02:30+08:00"
     assert result["evaluated_at"] == "2026-11-19T16:00:00+08:00"
     assert result["owner_role_in_place"] == "未登记"
@@ -57,3 +57,16 @@ async def test_urgent_is_retained_in_journal_but_not_adopted(ctx, monkeypatch):
     urgent, = [r for r in ctx.store.journal.list(trace_id=batch.id, module="B2") if r.detail.get("question_id") == "urgent"]
     assert urgent.outcome == "skipped" and urgent.summary == "和本人无关，未采用"
     assert urgent.detail["choice"] == "是"
+
+def test_subsecond_future_messages_do_not_claim_to_be_recent(ctx):
+    cfg = ctx.config.current.judges
+    cfg.implementation = "gemini_decisions"
+    cfg.include_message_times = True
+    cfg.context_fields = ["history"]
+    now = ctx.now()
+    future = now + timedelta(milliseconds=500)
+    msg = MessageContext("消息", at=future)
+    batch = BatchJudgeContext(msg.text, (msg,), history=(msg,), last_message_at=future, evaluated_at=now)
+    inputs = build_batch_questions(batch, cfg).matter.inputs
+    for key in ("history", "text"):
+        assert "消息" in inputs[key] and "刚刚" not in inputs[key] and "0s前" not in inputs[key]

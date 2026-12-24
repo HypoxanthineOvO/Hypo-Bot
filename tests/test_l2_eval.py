@@ -262,3 +262,162 @@ def test_real_overlay_preserves_profile_inputs_and_replaces_existing_pi_listener
     assert judges.endpoint == raw["judges"]["endpoint"] and judges.api_key_env == "DEMO_JUDGE_KEY"
     assert overlay.snapshot.channels.channels[0].endpoint == "http://127.0.0.1:25001/sample"
     assert read_yaml(source / "hypo-agent.yaml") == raw
+
+
+def _write_split_profile(source, *, judges=None, runtime_extra=None):
+    from hypo_agent.eval.overlay import write_yaml
+
+    files = {
+        "channels": {"channels": [{"id": "wechat", "kind": "real", "endpoint": "http://channel.invalid",
+                                   "seen_from": "assistant", "self_account": "demo", "token": "prod-tok"}]},
+        "transcribe": {"endpoint": "http://transcribe.invalid"},
+        "judges": judges or {
+            "implementation": "gemini_decisions",
+            "endpoint": "https://generativelanguage.googleapis.com/v1beta/decisions",
+            "model": "gemini-decision-2",
+            "api_key_env": "GEMINI_API_KEY",
+            "categories": {"custom_cat": "自定义分类"},
+            "questions": {"custom_q": {"text": "自定义问题", "options": ["是", "否"]}},
+        },
+        "routing": {},
+        "gate": {"vault_read_whitelist": ["secret"], "worker_delegates": ["codex"]},
+        "notify": {"important": {"channel_id": "wechat", "place_id": "owner"},
+                   "nightly": {"channel_id": "wechat", "place_id": "owner"},
+                   "info": {"channel_id": "wechat", "place_id": "owner"},
+                   "voice_bypass": {"enabled": True, "endpoint": "http://voice.invalid"}},
+        "schedule": {"items": []},
+        "capabilities": {"capabilities": [
+            {"id": "ext", "title": "外", "description": "外", "input_schema": {}, "output_schema": {},
+             "effect": "write", "gate": "ask", "transport": {"type": "http", "endpoint": "http://ext.invalid"}},
+        ]},
+        "executors": {"machines": [{"machine": "worker", "transport": "ssh"}], "vault_provider": "passbridge"},
+        "runtime": {
+            "backend": "pi",
+            "console_token": "prod-console",
+            "prompts_dir": "prompts",
+            "seed_dir": "seed",
+            "modules_path": "architecture/modules.yaml",
+            "models": {"director": "agy-acp/gemini-helium-medium", "chat": "agy-acp/gemini-helium-low"},
+            "pi_agy_binary": str(source / "bin" / "agy-bot"),
+            "acp_providers": [{"prefix": "codex", "binary": "/usr/bin/codex"}],
+            "pi_office_commands_file": str(source / "office.json"),
+            **(runtime_extra or {}),
+        },
+    }
+    for name, data in files.items():
+        write_yaml(source / f"{name}.yaml", data)
+
+
+def test_split_profile_overlay_preserves_judges_and_blocks_agy_acp_by_default(tmp_path):
+    source, run = tmp_path / "source", tmp_path / "run"
+    run.mkdir()
+    _write_split_profile(source)
+
+    with pytest.raises(EgressSealError, match="Worker / ACP"):
+        make_overlay(source, run, 25001, 25002, backend="real", overrides={}, seed_patch={}, allow_agy_acp=False)
+
+
+def test_split_profile_overlay_with_allow_agy_acp_still_seals_all_other_outlets(tmp_path):
+    from hypo_agent.config.runtime import ACPProvider
+
+    source, run = tmp_path / "source", tmp_path / "run"
+    run.mkdir()
+    _write_split_profile(source)
+    overlay = make_overlay(source, run, 25001, 25002, backend="real", overrides={}, seed_patch={
+        "places": [{"place_key": "$assistant_channel:l2-group", "title": "群", "kind": "group"}],
+    }, allow_agy_acp=True)
+    snap = overlay.snapshot
+    assert snap.judges.implementation == "gemini_decisions"
+    assert snap.judges.model == "gemini-decision-2"
+    assert snap.judges.endpoint == "https://generativelanguage.googleapis.com/v1beta/decisions"
+    assert snap.judges.api_key_env == "GEMINI_API_KEY"
+    assert list(snap.judges.categories) == ["custom_cat"]
+    assert list(snap.judges.questions) == ["custom_q"]
+    assert snap.runtime.pi_agy_binary == str(source / "bin" / "agy-bot")
+    assert snap.runtime.acp_providers == []
+    assert snap.runtime.pi_office_commands_file is None
+    assert snap.executors.machines == [] and snap.executors.vault_provider == "none"
+    assert snap.capabilities.capabilities == []
+    assert snap.transcribe.endpoint is None
+    assert snap.notify.voice_bypass is None
+    assert not snap.features.comms
+    assert snap.channels.channels[0].kind == "simulated"
+    assert snap.channels.channels[0].endpoint == "http://127.0.0.1:25001/wechat"
+    assert "wechat:l2-group" in (run / "seed" / "l2-seed-patch.yaml").read_text(encoding="utf-8")
+
+    # Even with allow_agy_acp=True, acp_providers / machines / office commands remain blocked.
+    for mutator in (
+        lambda s: s.runtime.acp_providers.append(ACPProvider(prefix="codex", binary="/usr/bin/codex")),
+        lambda s: s.executors.machines.append(Machine(machine="worker", transport="ssh")),
+        lambda s: setattr(s.executors, "vault_provider", "passbridge"),
+        lambda s: setattr(s.runtime, "pi_office_commands_file", "/tmp/office.json"),
+        lambda s: setattr(s.channels.channels[0], "kind", "real"),
+    ):
+        cloned = snap.model_copy(deep=True)
+        mutator(cloned)
+        with pytest.raises(EgressSealError):
+            assert_l2_egress_sealed(cloned, 25001, run, allow_agy_acp=True)
+
+
+def test_egress_seal_blocks_agy_acp_models_when_flag_disabled(overlay, tmp_path):
+    cloned = overlay.snapshot.model_copy(deep=True)
+    cloned.runtime.models = {"director": "agy-acp/gemini-helium-medium"}
+    with pytest.raises(EgressSealError, match="Worker / ACP"):
+        assert_l2_egress_sealed(cloned, 25001, tmp_path, allow_agy_acp=False)
+    assert_l2_egress_sealed(cloned, 25001, tmp_path, allow_agy_acp=True)
+
+
+def test_split_profile_missing_seed_dir_falls_back_to_builtin_grad_student_seed(tmp_path):
+    source, run = tmp_path / "source", tmp_path / "run"
+    run.mkdir()
+    _write_split_profile(source, runtime_extra={"seed_dir": str(tmp_path / "nonexistent-seed")})
+    overlay = make_overlay(source, run, 25001, 25002, backend="real", overrides={}, seed_patch={
+        "places": [{"place_key": "$assistant_channel:l2-group", "title": "群", "kind": "group"}],
+    }, allow_agy_acp=True)
+    assert (run / "seed" / "persons.yaml").is_file()
+    assert "is_owner: true" in (run / "seed" / "persons.yaml").read_text(encoding="utf-8")
+    assert Path(overlay.snapshot.runtime.seed_dir) == run / "seed"
+
+
+def test_l2_overlay_seals_proactive_schedule_db_env_and_binds_fallback_owner(tmp_path):
+    from hypo_agent.eval.runner import PRIVATE_HOST_ENV, bindings_for
+
+    assert "HYPO_AGENT_DB_PATH" in PRIVATE_HOST_ENV
+    source, run = tmp_path / "source", tmp_path / "run"
+    run.mkdir()
+    _write_split_profile(source, runtime_extra={"seed_dir": str(tmp_path / "nonexistent-seed")})
+    # Write proactive + schedule configs pointing to host paths.
+    (source / "proactive.yaml").write_text(
+        "pulse:\n  enabled: true\n  state_db_path: ~/.local/share/hypo-agent/proactive_state.db\n"
+        "idle_scheduler:\n  enabled: true\n  state_db_path: ~/.local/share/hypo-agent/proactive_state.db\n",
+        encoding="utf-8",
+    )
+    (source / "schedule.yaml").write_text(
+        'items:\n  - id: leak\n    cron: "0 9 * * *"\n    to: owner\n',
+        encoding="utf-8",
+    )
+    overlay = make_overlay(
+        source, run, 25001, 25002, backend="real", overrides={}, seed_patch={},
+        allow_agy_acp=True, user_bindings={"$owner": "custom-owner-wx"},
+    )
+    snap = overlay.snapshot
+    assert snap.schedule.items == []
+    assert not snap.proactive.pulse.enabled
+    assert not snap.proactive.idle_scheduler.enabled
+    assert Path(snap.proactive.pulse.state_db_path).resolve().is_relative_to(run.resolve())
+    assert bindings_for(snap)["$owner"] == "custom-owner-wx"
+
+    # Seal must reject enabled proactive tasks, host state_db_path, and non-empty schedule.
+    for mutator, match in (
+        (lambda s: setattr(s.proactive.pulse, "enabled", True), "主动任务"),
+        (lambda s: setattr(s.proactive.pulse, "state_db_path", "~/.local/share/hypo-agent/proactive_state.db"), "主动任务状态库"),
+        (lambda s: s.schedule.items.append(read_yaml(source / "schedule.yaml")["items"][0]), "定时任务"),
+    ):
+        from hypo_agent.config.runtime import Schedule
+        cloned = snap.model_copy(deep=True)
+        if match == "定时任务":
+            cloned.schedule.items.append(Schedule(id="leak", cron="0 9 * * *", to="owner"))
+        else:
+            mutator(cloned)
+        with pytest.raises(EgressSealError, match=match):
+            assert_l2_egress_sealed(cloned, 25001, run, allow_agy_acp=True)

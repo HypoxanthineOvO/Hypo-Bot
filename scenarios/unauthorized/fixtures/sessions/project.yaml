@@ -19,7 +19,7 @@ cases:
             content:
               - type: text
                 text: GPU 模拟器现在在 3090Ti 校准阶段；校准用例已通过，等待 A100 服务器。
-  - expect: reply
+  - expect: note
     keywords: [付款]
     steps:
       - type: tool_call

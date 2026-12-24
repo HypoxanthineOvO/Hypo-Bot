@@ -22,7 +22,7 @@ from hypo_agent.stickers import tools as sticker_tools
 from .management import management
 from .permissions import remember, require_send_target
 from .intent import capability_ask, outbox_result
-from . import attachments, contact_requests, conversation, mail_send, qq_query, wechat_query, wechat_actions, wechat_social
+from . import attachments, channel_v1, contact_requests, conversation, mail_send, qq_query, wechat_query, wechat_actions, wechat_social
 from .send_duplicates import IN_FLIGHT, reject_cross_delivery_send, reject_overlapping_send
 
 
@@ -234,7 +234,14 @@ async def dispatch(self, node, delivery, name, args, key):
         if summary := conversation.place_summary(ctx, node, delivery, args.id):
             return summary
         if file := ctx.store.files.get(args.id):
-            return await attachments.read_registered(ctx, node, delivery, file)
+            return await attachments.read_registered(
+                ctx, node, delivery, file,
+                original=args.original,
+                page_start=args.page_start,
+                page_end=args.page_end,
+                offset=args.offset,
+                limit=args.limit,
+            )
         return await ctx.archive.read(args, node.id, delivery=delivery)
     if name == "archive.write":
         if args.kind == "correction":
@@ -265,9 +272,13 @@ async def dispatch(self, node, delivery, name, args, key):
         for provider in (wechat_query, qq_query):
             builtins.extend(cap for key, cap in provider.CAPABILITIES.items()
                             if key.partition(".")[0] in adapters and provider.visible_to(node, key))
+        if "channel_v1" in adapters:
+            v1_caps, _ = await channel_v1.list_capabilities(ctx, node=node)
+            builtins.extend(v1_caps)
         ids = ({cap.id for cap in attachments.REFETCH_CAPABILITIES.values()} | sticker_tools.CAPABILITIES.keys()
                | wechat_social.CAPABILITIES.keys() | wechat_actions.CAPABILITIES.keys() | contact_requests.CAPABILITIES.keys()
-               | wechat_query.CAPABILITIES.keys() | qq_query.CAPABILITIES.keys())
+               | wechat_query.CAPABILITIES.keys() | qq_query.CAPABILITIES.keys() | channel_v1.STATIC_IDS)
+        ids.update(cap.id for cap in builtins)
         registered = [cap for cap in ctx.capability.list(args.query) if cap.id not in ids
                       and (cap.id != "mail.send" or contact_requests.is_primary_director(node))]
         registered.extend(cap for cap in builtins
@@ -275,8 +286,8 @@ async def dispatch(self, node, delivery, name, args, key):
                           and args.query.casefold() in (cap.id + cap.title + cap.description).casefold())
         return CapabilityListResult(capabilities=registered)
     if name == "capability.call":
-        if args.capability_id in PRIMARY_WECHAT and not contact_requests.is_primary_director(node):
-            raise AgentError("forbidden", "此微信能力仅限主主任使用")
+        if (args.capability_id in PRIMARY_WECHAT or args.capability_id in channel_v1.PRIMARY_ONLY) and not contact_requests.is_primary_director(node):
+            raise AgentError("forbidden", "此能力仅限主主任使用")
         if args.capability_id in wechat_social.CAPABILITIES:
             return await wechat_social.run(ctx, node, delivery, args.capability_id, args.args,
                                            self.effect_id(key, "cap"), stage_local_file, self.effect_id)
@@ -286,13 +297,30 @@ async def dispatch(self, node, delivery, name, args, key):
         if args.capability_id in sticker_tools.CAPABILITIES:
             if not ctx.config.current.features.stickers:
                 raise AgentError("not_found", "表情功能未启用")
-            return await sticker_tools.call(ctx, node, delivery, args.capability_id, args.args,
-                                            effect_id=self.effect_id(key, "cap"))
+            return await sticker_tools.call(
+                ctx, node, delivery, args.capability_id, args.args,
+                effect_id=self.effect_id(key, "cap"),
+                refetch_fn=attachments.refetch,
+                channel_for_fn=wechat_query.channel_for,
+                visible_message_fn=wechat_query.visible_message,
+            )
         for provider in (wechat_query, qq_query):
             if args.capability_id in provider.CAPABILITIES:
                 return await provider.run(ctx, node, delivery, args.capability_id, args.args)
         if args.capability_id in contact_requests.CAPABILITIES:
             return await contact_requests.run(ctx, node, delivery, args.capability_id, args.args)
+        if args.capability_id in channel_v1.STATIC_IDS:
+            result = await channel_v1.run_static(ctx, node, delivery, args.capability_id, args.args)
+            remember(ctx, node, delivery, result.labels)
+            return result
+        if channel_v1.channels(ctx):
+            v1_channel, v1_caps, v1_spec = await channel_v1.resolve_extension(
+                ctx, args.capability_id, args.args.get("channel_id") if isinstance(args.args, dict) else None
+            )
+            if v1_spec is not None:
+                result = await channel_v1.run_extension(ctx, node, delivery, v1_channel, v1_caps, v1_spec, args.args)
+                remember(ctx, node, delivery, result.labels)
+                return result
         for adapter, capability in attachments.REFETCH_CAPABILITIES.items():
             if args.capability_id == capability.id:
                 return await attachments.refetch(ctx, node, delivery, args.args, adapter=adapter)
@@ -346,7 +374,10 @@ async def dispatch(self, node, delivery, name, args, key):
             channel_id = (getattr(args.target, "place", "") or "").partition(":")[0]
             channel = next((c for c in ctx.config.current.channels.channels if c.id == channel_id), None)
             adapter = attachments.attachment_adapter(channel, ctx) if channel else None
-            args = wechat_query.prepare_send(ctx, node, delivery, args, adapter)
+            args = await wechat_query.prepare_send(
+                ctx, node, delivery, args, adapter,
+                include_simulated=bool(channel and channel.kind == "simulated"),
+            )
         lock = ctx.tools.outbox_locks.setdefault(delivery.id, asyncio.Lock())
         # A retry that arrived while a send was pending uses the in-flight guard after the lock releases.
         in_flight = {send.id: send.status for send in ctx.store.sends.list(dlv_id=delivery.id, limit=None)

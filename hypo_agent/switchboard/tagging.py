@@ -1,12 +1,14 @@
 from dataclasses import replace
+import logging
+import sqlite3
 
 from hypo_agent.store.labels import TimelineAttachments, has_never_labels, late_file_refs
 from hypo_agent.inbox.paired_places import merge_paired_history
-from hypo_agent.shared.paired_places import opaque_place_title, paired_owner_place
+from hypo_agent.shared.paired_places import opaque_place_title, paired_assistant_place, paired_owner_place
 from hypo_agent.judge.actions import LOOK, action_scores
 from hypo_agent.judge.background import chime_in_rules, confirmed_place_facts, read_batch_background, safe_brief
 from hypo_agent.judge.inputs import (AttachmentContext, BatchJudgeContext, MEDIA_HISTORY_WINDOW, MessageContext,
-    batch_fields, build_batch_questions, can_use_voice_input, effective_b2, has_gemini_route,
+    aware_timestamp, batch_fields, build_batch_questions, can_use_voice_input, effective_b2, elapsed, has_gemini_route,
     ownership_candidates, skip_folded)
 from hypo_agent.schema import AgentError, Matter, OwnerNode
 from .state import batch_tags, complete, identify, is_inbound_assistant_direct, load, save, text_of
@@ -168,6 +170,56 @@ def ownership_plan(ctx, batch, cfg):
     return ownership_candidates(ctx.store.nodes.list(), batch.place_key, cfg.routing.candidate_limit)
 
 
+def _place_status(ctx, place, history, now):
+    from hypo_agent.shared.place_status import SEND_SCAN_LIMIT, active_tasks, waiting_followups_in
+
+    def optional(name, query):
+        try:
+            return query()
+        except (AttributeError, sqlite3.Error, TypeError, ValueError, RuntimeError, AgentError) as exc:
+            logging.getLogger(__name__).warning("判断场所状态 %s 不可用（%s）", name, type(exc).__name__)
+            return None
+
+    places = {place, optional("paired_owner", lambda: paired_owner_place(ctx, place)),
+              optional("paired_assistant", lambda: paired_assistant_place(ctx, place))} - {None}
+    cutoff = aware_timestamp(now)
+
+    def valid_times(times):
+        for when in times:
+            stamp = aware_timestamp(when)
+            if stamp is not None and cutoff is not None and stamp <= cutoff:
+                yield when
+
+    status = {}
+    waiting = []
+    speech = [row.at for row in history if row.role == "assistant"]
+    for key in places:
+        items = optional("pending_followups", lambda: waiting_followups_in(ctx, key))
+        waiting.extend(items or ())
+        spoke = optional("assistant_last_spoke_ago", lambda: ctx.switchboard.last_spoke(key))
+        speech.append(spoke)
+        if key != place and not elapsed(spoke, now) and cutoff is not None:
+            # Owner-side input may not include the assistant's timeline. Read only for the timestamp.
+            rows = optional("paired_history", lambda: ctx.store.place_timeline_before(
+                key, before_at=now, limit=ctx.config.current.judges.history_limit))
+            speech.extend(row.at for row in rows or () if row.role == "assistant")
+    if waiting:
+        pending = {"count": len({item.id for item in waiting})}
+        oldest = min(valid_times(item.started_at for item in waiting), key=aware_timestamp, default=None)
+        if age := elapsed(oldest, now):
+            pending["oldest_ago"] = age
+        status["pending_followups"] = pending
+    tasks = optional("active_tasks", lambda: active_tasks(
+        ctx, lambda task, origin: origin in places, SEND_SCAN_LIMIT, places=places))
+    if tasks:
+        status["active_tasks"] = len({task.id for task, _ in tasks})
+
+    latest = max(valid_times(speech), key=aware_timestamp, default=None)
+    if age := elapsed(latest, now):
+        status["assistant_last_spoke_ago"] = age
+    return status
+
+
 def read_judge_context(ctx, batch, events, cfg, *, evaluated_at=None, plan=None):
     judges = cfg.judges
     bound, candidates = plan if plan is not None else ownership_plan(ctx, batch, cfg)
@@ -217,7 +269,9 @@ def read_judge_context(ctx, batch, events, cfg, *, evaluated_at=None, plan=None)
         tuple(history_message(ctx, row, accounts, refs) for row in history), background, candidates, bound is not None,
         batch.tags.from_owner and batch.tags.to_assistant, last.occurred_at, evaluated_at, last.kind,
         accounts, folded, non_owner_to_assistant=addressed, chime_in_eligible=chime_in,
-        timezone=cfg.runtime.timezone, chime_in_rules=decisions)
+        timezone=cfg.runtime.timezone, chime_in_rules=decisions,
+        place_status=_place_status(ctx, batch.place_key, history, evaluated_at)
+        if gemini or judges.implementation == "decisions" else {})
 
 
 async def matter(ctx, batch, events, cfg, *, questions=None):

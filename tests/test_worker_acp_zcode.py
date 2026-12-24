@@ -297,3 +297,14 @@ async def test_worker_spawn_resolves_visible_original_and_remembers_labels(ctx, 
         assert ctx.store.tasks.get("tsk_invisible") is None and worker.run.await_count == 1
     finally:
         await manager.stop()
+
+
+def test_wrap_ssh_argv_enforces_identities_only():
+    from hypo_agent.runtime.worker.drivers import _wrap_ssh_argv
+
+    machine = Machine(machine="remote", transport="ssh", ssh_host="example-host", ssh_user="demo-user", drivers=["codex"])
+    argv = _wrap_ssh_argv(machine, ["echo", "hello world"])
+    assert argv[0] == "ssh"
+    assert "-o" in argv and "BatchMode=yes" in argv and "IdentitiesOnly=yes" in argv
+    assert argv[-2] == "demo-user@example-host"
+    assert argv[-1] == "echo 'hello world'"

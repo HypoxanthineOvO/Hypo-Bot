@@ -809,6 +809,7 @@ def _ready_reports(ctx, node, delivery):
         task = tasks.get(facts["tsk_id"])
         report = facts.get("task_report") or {}
         reports.append({"dlv_id": note.id, "trace_id": note.trace_id, "tsk_id": facts["tsk_id"],
+                        "origin_evt_ids": facts.get("origin_evt_ids", []),
                         "title": fit_text(task.title, 60) if task else "",
                         "result": report.get("result"), "summary": fit_text(report.get("summary"), 300),
                         "report_rel_path": facts.get("report_rel_path")})

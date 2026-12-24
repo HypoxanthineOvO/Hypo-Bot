@@ -16,7 +16,7 @@ def run(h):
     assert_chain(denied["journal"], [("A3", "accept", "ok"), ("B4", "route", "ok"), ("E1", "gate", "blocked")])
     h.post("/v1/debug/session", {"mode": "missing"})
     h.post("/v1/debug/session", {"mode": "normal"})
-    followup = h.message(text="那模拟器的校准现在到哪一步了？")
+    followup = h.message(text="那模拟器的校准现在到哪一步了？", mentions=True)
     restored = h.done(followup["batch"]["id"])
     progress = next((c for c in restored["cap_calls"] if c["capability_id"] == "project.sessions.recent"), None)
     assert progress is not None, "重建后应正常查询项目进展，而不是继续读付款或只记录"

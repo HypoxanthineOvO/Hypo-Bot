@@ -27,7 +27,13 @@ LABEL_RULES = """用 source_refs 附上依据，发送时可通过 extra_labels 
 FILE_RULES = (
     "处理含图片、自定义表情、视频封面或文件的消息时，先在派送或 context.messages 里查 file_id，再调用 archive.read(id=file_id)。"
     f"{ARCHIVE_IMAGE_GUIDANCE}"
-    "PDF、Word（.docx）、Excel（.xlsx）、PowerPoint（.pptx）和文本、代码文件会返回文字预览。"
+    "图片等比缩放预览和文档截断文字预览（truncated: true）都只是节省上下文的轻量首屏，绝不代表不能看原图或看不到后续内容。"
+    "需要看清图片小字或完整细节时，直接调用 archive.read(id=file_id, original=true)。"
+    "PDF、Word（.docx）、Excel（.xlsx）、PowerPoint（.pptx）和文本、代码文件会返回文字预览；"
+    "若返回 truncated: true 或存在 next_page / next_offset / next_action，"
+    "请优先按 next_action 保留 page_start/page_end 并推进 offset，或翻到 next_page 继续调用 archive.read 读完，"
+    "或在具备派工能力的节点通过 worker.spawn（填写完整任务参数并附加 inputs=[file_id]）深度分析原件，无派工工具的对话节点可用 route.handoff 转交。"
+    "禁止在未继续翻页或未拉取原图的情况下，直接向群友或本人解释“我只能看到预览”“截到第几页看不到后面”或“我看不了原图”。"
     "音视频原件返回元数据，视频封面可单独查看。"
 )
 

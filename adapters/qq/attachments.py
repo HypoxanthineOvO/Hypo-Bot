@@ -53,7 +53,7 @@ def _group_key(index, asset):
     return (kind or "unknown", base_id if base_id is not None else index)
 
 
-async def _try_asset(source, root, channel_id, account, asset, max_bytes, filename):
+async def _try_asset(source, root, channel_id, account, asset, max_bytes, filename, *, defer_transient=False):
     name = asset_name(asset) or filename
     status = asset.get("status") or "pending"
     if status != "available":
@@ -86,15 +86,24 @@ async def _try_asset(source, root, channel_id, account, asset, max_bytes, filena
     except MediaStorageError:
         return AttachmentResult(name=name, status="storage_error")
     except (SourceError, AgentError, OSError) as exc:
-        return AttachmentResult(name=name, status=source_status(exc))
+        status = source_status(exc)
+        if defer_transient and status == "failed" and (
+            isinstance(exc, OSError)
+            or (isinstance(exc, SourceError) and (exc.code == "unreachable" or (exc.status is not None and exc.status >= 500)))
+        ):
+            status = "pending"
+        return AttachmentResult(name=name, status=status)
     return AttachmentResult(name=content.name, status="available", content=content)
 
 
 async def fetch_attachments(source, root, channel_id, account, message_id, max_bytes, *,
-                            filename=None, quiet_stickers=False):
+                            filename=None, quiet_stickers=False, skip_asset_ids=None,
+                            downloaded_ids=None, raise_list_errors=False, defer_transient=False):
     try:
         assets = await source.list_attachments(account, message_id)
     except (SourceError, AgentError, OSError) as exc:
+        if raise_list_errors:
+            raise
         return AttachmentBatch(items=[AttachmentResult(name=filename, status=source_status(exc))])
 
     grouped = {}
@@ -106,22 +115,31 @@ async def fetch_attachments(source, root, channel_id, account, message_id, max_b
 
     results = []
     for candidates in grouped.values():
+        if skip_asset_ids and any(
+            str(item.get("id")) in skip_asset_ids for item in candidates if item.get("id") is not None
+        ):
+            continue
         ordered = sorted(candidates, key=lambda item: _VARIANT_PRIORITY.get(item.get("variant"), 3))
         fallback = None
         chosen = None
+        chosen_id = None
         for candidate in ordered:
-            outcome = await _try_asset(source, root, channel_id, account, candidate, max_bytes, filename)
+            outcome = await _try_asset(source, root, channel_id, account, candidate, max_bytes, filename,
+                                       defer_transient=defer_transient)
             if outcome.content is not None:
                 chosen = outcome
+                chosen_id = candidate.get("id")
                 break
             if fallback is None or candidate.get("variant") in (None, "normal"):
                 fallback = outcome
         if chosen is not None:
+            if downloaded_ids is not None and chosen_id is not None:
+                downloaded_ids.append(str(chosen_id))
             results.append(chosen)
         elif fallback is not None:
             if quiet_stickers and all(item.get("kind") == "sticker" for item in candidates):
                 continue
             results.append(fallback)
-    if not results and quiet_stickers and grouped:
+    if not results and (quiet_stickers or skip_asset_ids) and grouped:
         return AttachmentBatch(items=[])
     return AttachmentBatch(items=results or [AttachmentResult(name=filename, status="not_found")])

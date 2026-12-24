@@ -48,7 +48,14 @@ class Gate(Policy, Asks, Notifications, CapabilityChecks, Details):
                 and stored.target.topic == (request.target.topic or NIGHT_ARCHIVE_TOPIC)
                 and self.meta_get(NIGHT_NOTIFY_PREFIX + stored.id) is True)
 
-    async def _submit(self, request, *, reserve=None):
+    async def approve_inline_sticker(self, request):
+        # The parent holds the delivery lock while waiting for its outbound task.
+        if not self.ctx.stickers.is_inline_child(request):
+            raise AgentError("invalid_request", "仅允许正文附带的自动表情")
+        async with self.send_locks.setdefault(request.id, asyncio.Lock()):
+            return await self._submit(request, inline=True)
+
+    async def _submit(self, request, *, reserve=None, inline=False):
         ctx = self.ctx
         old = ctx.store.sends.get(request.id)
         if old:
@@ -119,6 +126,8 @@ class Gate(Policy, Asks, Notifications, CapabilityChecks, Details):
             if notice:
                 await self.submit(notice)
             return request
+        if inline:
+            return request  # Outbound already holds the target lock and owns this single attempt.
         return await self.dispatch(request)
 
     def save_send(self, request, module, summary, outcome="ok"):

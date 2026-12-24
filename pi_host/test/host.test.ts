@@ -919,20 +919,23 @@ function imageEvent(...fileIds: string[]) {
 
 async function acpImageFixture(t: TestContext, {
   supportsImages = true, rejectPrompts, coreReply = () => ({ output: imageReadOutput }),
-}: { supportsImages?: boolean; rejectPrompts?: "images" | "all"; coreReply?: HostFixtureOptions["coreReply"] } = {}) {
+}: { supportsImages?: boolean; rejectPrompts?: "images" | "all" | "auth"; coreReply?: HostFixtureOptions["coreReply"] } = {}) {
   const dir = await temp(t);
   const fakeAgy = join(dir, "fake-agy-images.mjs");
   const logPath = join(dir, "prompts.jsonl");
   await writeFile(fakeAgy, `#!/usr/bin/env node
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 const logPath = ${JSON.stringify(logPath)};
+const expired = ${rejectPrompts === "auth"} && !existsSync(logPath);
 const agentCapabilities = ${JSON.stringify(supportsImages ? { promptCapabilities: { image: true } } : {})};
 const send = msg => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\\n");
 createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
   if (method === "initialize") {
     send({ id, result: { protocolVersion: 1, agentCapabilities } });
+  } else if (method === "session/load") {
+    send({ id, error: { code: -32602, message: "session not found" } });
   } else if (method === "session/new") {
     send({ id, result: { sessionId: "image_test_session" } });
   } else if (method === "session/set_model") {
@@ -947,14 +950,18 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line =
       return;
     }
     send({ method: "session/update", params: { update: {
-      sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ACP turn completed" },
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text: expired ? "⚠ Authentication expired. Please log back in." : "ACP turn completed" },
     } } });
     send({ id, result: { stopReason: "end_turn" } });
   }
 });
 `, { mode: 0o700 });
   const f = await fixture(t, { coreReply, hostOptions: { agyBinary: fakeAgy, hostEndpoint: {}, fallbackModel: "test/model" } });
-  f.faux.setResponses([fauxAssistantMessage("Cross-provider fallback")]);
+  const fallbackPrompts: string[] = [];
+  f.faux.setResponses([context => {
+    fallbackPrompts.push(JSON.stringify(context.messages.at(-1)?.content));
+    return fauxAssistantMessage("Cross-provider fallback");
+  }]);
   const path = await f.ensure({ ...f.node, model: "agy-acp/image-test" });
   const submit = async (events: unknown[], context?: unknown) => {
     const delivery = { id: "dlv_direct_image", node_id: f.node.node_id, events, context };
@@ -966,7 +973,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line =
     return (await f.rpc(path + "/events?after_seq=0")).events;
   };
   const prompts = async () => (await readFile(logPath, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-  return { calls: f.calls, rpc: f.rpc, path, submit, finish, prompts, nodeDir: join(f.dataDir, "nodes", f.node.ref) };
+  return { calls: f.calls, rpc: f.rpc, path, submit, finish, prompts, fallbackPrompts, nodeDir: join(f.dataDir, "nodes", f.node.ref) };
 }
 
 const acpDeliveryText = (delivery: unknown) => "当前派送：\n" + JSON.stringify(delivery);
@@ -1014,7 +1021,7 @@ test("ACP without prompt image capability skips Core prefetch", async t => {
 });
 
 test("ACP prefetch skips GIFs, denied reads and oversized images and reads at most four unique IDs", async t => {
-  const oversized = Buffer.alloc(4 * 1024 * 1024 + 1).toString("base64");
+  const oversized = Buffer.alloc(2 * 1024 * 1024 + 1).toString("base64");
   const f = await acpImageFixture(t, { coreReply: ({ arguments: args }) => {
     if (args.id === "fil_gif") return { output: { image: { data: PNG_BASE64, mime_type: "image/gif" } } };
     if (args.id === "fil_denied") return { status: 403, output: { code: "forbidden", message: "File is not visible" } };
@@ -1026,27 +1033,49 @@ test("ACP prefetch skips GIFs, denied reads and oversized images and reads at mo
 
   assert.deepEqual(f.calls.map(call => call.arguments.id), ["fil_gif", "fil_denied", "fil_oversized", "fil_fixture"]);
   assert.deepEqual(await f.prompts(), [[{
-    type: "text", text: acpDeliveryText(delivery) + attachedImageNote("fil_fixture（screenshot.png）"),
+    type: "text",
+    text: acpDeliveryText(delivery) + attachedImageNote("fil_fixture（screenshot.png）")
+      + "\n[以下图片超过轻量预览体积上限未直接内联：fil_oversized]",
   }, pngPromptBlock]]);
   assert.equal(events.at(-1).type, "turn_end");
 });
 
 test("ACP prefetch stops at the decoded aggregate image budget", async t => {
-  const bytes = 4 * 1024 * 1024;
+  const bytes = 2 * 1024 * 1024;
   const data = Buffer.alloc(bytes).toString("base64");
   const f = await acpImageFixture(t, { coreReply: ({ arguments: args }) => {
     if (args.id === "fil_jpeg") return { output: { image: { data, mime_type: "image/jpeg" } } };
     if (args.id === "fil_webp") return { output: { image: { data, mime_type: "image/webp" } } };
+    if (args.id === "fil_third") return { output: { image: { data, mime_type: "image/png" } } };
     return { output: imageReadOutput };
   } });
-  const delivery = await f.submit([imageEvent("fil_jpeg", "fil_webp", "fil_fixture", "fil_unread")]);
+  const delivery = await f.submit([imageEvent("fil_jpeg", "fil_webp", "fil_third", "fil_fixture")]);
   const events = await f.finish(delivery.id);
 
-  assert.deepEqual(f.calls.map(call => call.arguments.id), ["fil_jpeg", "fil_webp", "fil_fixture"]);
+  assert.deepEqual(f.calls.map(call => call.arguments.id), ["fil_jpeg", "fil_webp", "fil_third", "fil_fixture"]);
   assert.deepEqual(await f.prompts(), [[{
-    type: "text", text: acpDeliveryText(delivery) + attachedImageNote("fil_jpeg、fil_webp"),
-  }, { type: "image", mimeType: "image/jpeg", bytes }, { type: "image", mimeType: "image/webp", bytes }]]);
+    type: "text", text: acpDeliveryText(delivery) + attachedImageNote("fil_jpeg、fil_webp、fil_third"),
+  }, { type: "image", mimeType: "image/jpeg", bytes }, { type: "image", mimeType: "image/webp", bytes }, { type: "image", mimeType: "image/png", bytes }]]);
   assert.equal(events.at(-1).type, "turn_end");
+});
+
+test("ACP expiry on an image skips text retry, falls back and recovers on a fresh process", async t => {
+  const f = await acpImageFixture(t, { rejectPrompts: "auth" });
+  const delivery = await f.submit([imageEvent("fil_fixture")]);
+  const events = await f.finish(delivery.id);
+  const prompts = await f.prompts();
+  assert.equal(prompts.length, 1);
+  assert.deepEqual(prompts[0][1], pngPromptBlock);
+  assert.deepEqual(events.map((event: { type: string }) => event.type), ["tool_call", "assistant_text", "turn_end"]);
+  assert.equal(events[1].data.text, "Cross-provider fallback");
+  assert.match(f.fallbackPrompts[0], /原因：upstream_auth/);
+
+  const id = "dlv_after_login";
+  await f.rpc(f.path + "/deliveries", { delivery: { id, node_id: delivery.node_id } }, 202);
+  const recovered = await f.finish(id);
+  assert.equal(recovered.at(-2).data.text, "ACP turn completed");
+  assert.equal(recovered.at(-1).type, "turn_end");
+  assert.equal(f.fallbackPrompts.length, 1);
 });
 
 test("ACP retries rejected image prompts once in text after read-only prefetch", async t => {

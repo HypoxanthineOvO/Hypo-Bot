@@ -11,6 +11,7 @@ from .judge_wait import retry_judge, unavailable
 from .tagging import can_judge_voice, recognize, matter, ownership, folded_batch, passive_system_batch, UNAVAILABLE
 from .transcribe import transcribe
 from .sending import fixed_send
+from .failover import FAILOVER_ATTENTION
 from .routing import PAIRED_MESSAGE_DUPLICATE, PAIRED_MENTION_DUPLICATE, fast_route, route
 from .unjudged import mark_unjudged
 from hypo_agent import followup
@@ -52,6 +53,12 @@ async def pipeline(ctx, batch):
         return
     if duplicates:
         events = [event for event in events if event.id not in duplicates]
+    failover = getattr(ctx.switchboard, "failover", None)
+    if failover is not None:
+        suppressed, reason = await failover.should_suppress(batch, cfg, events=events)
+        if suppressed:
+            record_only(ctx, batch, reason, FAILOVER_ATTENTION)
+            return
     if stage_after(batch, "A2"):
         await transcribe(ctx, batch, events, cfg)
         if superseded(ctx, batch.id):

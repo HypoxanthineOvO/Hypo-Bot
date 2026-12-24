@@ -4,7 +4,6 @@ import json
 import sqlite3
 from pathlib import Path
 import subprocess
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -34,10 +33,8 @@ CODEX = {"codex_cpa": LlmProviderConfig(kind="openai_compat", base_url="https://
 
 
 @pytest.fixture
-def project_test_root():
-    # Keep the simulated user independent of the real account owning TMPDIR.
-    with TemporaryDirectory(prefix="hypo-proj-test-", dir="/tmp") as directory:
-        yield Path(directory)
+def project_test_root(tmp_path):
+    return tmp_path
 
 
 def readonly_cli(tmp_path, report="检查了项目，未发现异常"):
@@ -736,20 +733,20 @@ async def test_classmate_audit_sends_only_bounded_authorized_evidence(tmp_path, 
 
 async def test_idle_model_failover_and_task_backoff(tmp_path):
     config = config_at(
-        tmp_path, tasks=[task("first", required_pools=["exampleprovider-go", "codex"], cooldown_hours=168),
+        tmp_path, tasks=[task("first", required_pools=["relay-go", "codex"], cooldown_hours=168),
                          task("second", required_pools=["spare"])],
         pool_policies={
-            "exampleprovider-go": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/exampleprovider", "priority_boost": 100},
+            "relay-go": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/relay-hub", "priority_boost": 100},
             "codex": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/codex"},
             "spare": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/spare"},
         },
     )
     config.prototype_codex_binary = readonly_cli(tmp_path)
-    services = Services({"exampleprovider-go": 100, "codex": 100, "spare": 100})
-    (tmp_path / "exampleprovider.broken").touch()
+    services = Services({"relay-go": 100, "codex": 100, "spare": 100})
+    (tmp_path / "relay-hub.broken").touch()
 
     result = await services.run(config)
-    assert [row["pool_id"] for row in result["pool_failures"]] == ["exampleprovider-go"]
+    assert [row["pool_id"] for row in result["pool_failures"]] == ["relay-go"]
     assert result["executed"][0]["pool_id"] == "codex" and result["status"] == "ok"
 
     config.state_db_path = str(tmp_path / "retry.db")
@@ -885,13 +882,13 @@ async def test_active_audit_does_not_create_board_md_when_absent(tmp_path):
 async def test_active_audit_can_use_an_explicit_quota_pool_for_the_override_model(tmp_path):
     repo = make_repo(tmp_path / "repo")
     (repo / "BOARD.md").write_text("# 协作板\n\n## 留言\n")
-    services = Services({"codex": 100, "exampleprovider-glm": 100, "exampleprovider-go": 100}, findings=[FINDING])
-    services.models["exampleprovider"] = services.models["fixture"]
-    config = config_at(tmp_path, active_audit={"enabled": True, "model": "exampleprovider/audit", "pool_id": "codex",
+    services = Services({"codex": 100, "relay-glm": 100, "relay-go": 100}, findings=[FINDING])
+    services.models["relay-hub"] = services.models["fixture"]
+    config = config_at(tmp_path, active_audit={"enabled": True, "model": "relay-hub/audit", "pool_id": "codex",
                                               "explicit_repos": [str(repo)]}, pool_policies={
         "codex": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/work"},
-        "exampleprovider-glm": {"any_time_min_remaining": 50, "model_spec": "exampleprovider/glm"},
-        "exampleprovider-go": {"any_time_min_remaining": 50, "model_spec": "exampleprovider/flash"},
+        "relay-glm": {"any_time_min_remaining": 50, "model_spec": "relay-hub/glm"},
+        "relay-go": {"any_time_min_remaining": 50, "model_spec": "relay-hub/flash"},
     })
     State(config.state_db_path).set_quota_lease("codex", mode="reserved", until_at=DAY, at=NIGHT)
     assert not (await services.run(config))["audits"]
@@ -972,7 +969,7 @@ def test_classmate_snapshot_follows_registered_symlink_through_search_only_paren
 @pytest.mark.parametrize(("has_bug", "errors"), [(True, []), (False, []), (True, ["remote unreadable"]),
                                                     (False, ["remote unreadable"])])
 async def test_classmate_coding_audit_reports_only_verified_project_findings(tmp_path, monkeypatch, has_bug, errors):
-    host = "lab-node" if errors and not has_bug else "fixture-host"
+    host = "lab-node" if errors and not has_bug else "genesis"
     monkeypatch.setattr("hypo_agent.proactive.classmate_audit.socket.gethostname", lambda: host + ".example")
     local = [host, host + "-ops", host + "-personal", "local", "localhost"]
     root = tmp_path / "lab"
@@ -981,7 +978,7 @@ async def test_classmate_coding_audit_reports_only_verified_project_findings(tmp
     binary = tmp_path / "codex-fixture"
     verdict = {
         "status": ("failed" if has_bug else "partial") if errors else "done" if has_bug else "skipped",
-        "findings": [{"severity": "P1", "project": str(root), "machine": "fixture-host-ops", "path": "metric.py", "line": 1,
+        "findings": [{"severity": "P1", "project": str(root), "machine": "genesis-ops", "path": "metric.py", "line": 1,
                       "evidence": "对任意输入都返回零", "impact": "实验无法区分", "suggested_fix": "按样本计算"}] if has_bug else [],
         "errors": errors,
     }
@@ -1020,7 +1017,7 @@ import os, pathlib, sys
 args = sys.argv
 assert "--dangerously-bypass-approvals-and-sandbox" in args
 assert "--sandbox" not in args
-assert 'model_providers.exampleprovider.wire_api="responses"' in args
+assert 'model_providers.relay_hub.wire_api="responses"' in args
 assert "shell_environment_policy.exclude" in " ".join(args)
 prompt = sys.stdin.read()
 assert all(term in prompt for term in ("无人请求的他人资料审查保持只读", "安全可逆范围内直接修复", "passbridge env", "Hypo-Expression"))
@@ -1036,8 +1033,8 @@ sys.exit(7)
     monkeypatch.setattr("hypo_agent.proactive.idle_scheduler._IDLE_REPORTS_DIR", tmp_path / "reports")
     config = config_at(tmp_path, prototype_codex_binary=str(binary))
     report, path, diagnostic = await _run_codex_cli_task(
-        task("readonly", repo_path=str(tmp_path)), {"model_spec": "exampleprovider/gpt-fixture"}, config, NIGHT,
-        providers={"exampleprovider": LlmProviderConfig(kind="openai_compat", binary="codex", base_url="https://fixture.example.test/v1",
+        task("readonly", repo_path=str(tmp_path)), {"model_spec": "relay_hub/gpt-fixture"}, config, NIGHT,
+        providers={"relay_hub": LlmProviderConfig(kind="openai_compat", base_url="https://fixture.example.test/v1",
                                               api_key_env="FIXTURE_IDLE_API_AUTH")},
     )
     assert "完成部分核查" in report and "fixture CLI stopped" in diagnostic
@@ -1117,10 +1114,10 @@ async def test_branch_preserves_wrong_directory_and_skips_unsafe_staging(tmp_pat
 async def test_readonly_rejects_incomplete_cli_reports_and_never_uses_text_pool(tmp_path, text):
     config = config_at(tmp_path, tasks=[task("inspect")], prototype_codex_binary=readonly_cli(tmp_path, text),
                        pool_policies={
-                           "exampleprovider-go": {"any_time_min_remaining": 50, "model_spec": "fixture/go", "priority_boost": 99},
+                           "relay-go": {"any_time_min_remaining": 50, "model_spec": "fixture/go", "priority_boost": 99},
                            "codex": {"any_time_min_remaining": 50, "model_spec": "codex_cpa/work"},
                        })
-    services = Services({"exampleprovider-go": 100})
+    services = Services({"relay-go": 100})
     assert not (await services.run(config))["executed"]
     services.pools["codex"] = 100
     result = await services.run(config)

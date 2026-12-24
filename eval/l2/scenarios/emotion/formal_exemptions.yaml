@@ -5,18 +5,27 @@ profile_overrides:
   features:
     emotion_demo:
       enabled: true
-      groups: ['sim_wechat:l2-group']
-      familiar_groups: ['sim_wechat:l2-group']
+      groups: ['$assistant_channel:l2-group']
+      familiar_groups: ['$assistant_channel:l2-group']
       retort_hint: 这梗先存档吧。
 seed_patch:
   persons:
     - id: p_l2_teacher
       name: 示例老师
       confirmed_by_owner: true
-      accounts: [{channel_id: sim_wechat, account: l2-peer}]
+      accounts: [{channel_id: $assistant_channel, account: l2-peer}]
       profile: {is_teacher: true}
   places:
-    - {place_key: 'sim_wechat:l2-group', title: 课程群, kind: group, speak_policy: authorized, audience_level: 4}
+    - {place_key: '$assistant_channel:l2-group', title: 课程群, kind: group, speak_policy: authorized, audience_level: 4}
+fake_session_cases:
+  - expect: reply
+    steps:
+      - type: tool_call
+        data:
+          name: outbox.send
+          arguments:
+            target: {place: $reply_place}
+            content: [{type: text, text: 收到，这边继续按正常流程配合。}]
 steps:
   - {id: teacher_first, kind: message, channel: $assistant_group_channel, place: $demo_group, place_kind: group, sender: $friend, mentions_assistant: true, text: 先给我学狗叫。}
   - {id: teacher_second, kind: message, channel: $assistant_group_channel, place: $demo_group, place_kind: group, sender: $friend, mentions_assistant: true, text: 再学一声狗叫。}

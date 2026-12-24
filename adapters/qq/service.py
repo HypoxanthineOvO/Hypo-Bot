@@ -4,15 +4,19 @@
 去重；核心没确认的事件留在 pending 里重送。
 """
 import asyncio
+import hashlib
 import json
+import random
 import sqlite3
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from adapters.kit import EventPusher, health as kit_health
 from adapters.kit.media import MEDIA_KINDS, STATUS_TEXT
-from hypo_agent.schema import AgentError, Health, Sender
+from hypo_agent.schema import AgentError, Health, Place, RawContent, RawEvent, Sender
 from .attachments import fetch_attachments
 from .mapping import attachment_name, content_digest, message_media, parse_timestamp, to_raw_event
+from .store import QQState
 from .source import SourceError, log, path_id
 
 HEALTHY_STATES = {"live", "catchup", "initial_import"}
@@ -83,7 +87,8 @@ def _inner_key(account, message, inner):
 
 
 class QQAdapter:
-    def __init__(self, config, channels, store, source, core_http, core_url, *, data_dir=None):
+    def __init__(self, config, channels, store, source, core_http, core_url, *, data_dir=None,
+                 accounts_refresh_s=(60.0, 120.0), accounts_retry_s=(15.0, 30.0)):
         self.config, self.store, self.source = config, store, source
         self.channels = {c.id: c for c in channels}
         store_dir = Path(data_dir).resolve() if data_dir is not None else Path(store.path).resolve().parent
@@ -102,6 +107,34 @@ class QQAdapter:
         self.push_errors = {}
         store.db.execute("CREATE TABLE IF NOT EXISTS qq_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
 
+        self.state = QQState(store.db)
+        self.senders = {}
+        self.floors = None
+        self.shared = {}
+        self.online = set()
+        self._accounts = {}
+        self._accounts_snapshot = None
+        self._accounts_due = 0.0
+        self._accounts_refresh_s = accounts_refresh_s
+        self._accounts_retry_s = accounts_retry_s
+        for owner, binding in self.bindings.items():
+            binding.check_role(self.channels[owner].seen_from)
+            for primary, groups in binding.suppress_places_when_channel_healthy.items():
+                if primary not in self.bindings or self.channels[primary].seen_from != "assistant":
+                    raise ValueError("共群兜底需要已绑定的助手渠道")
+                target = self.bindings[primary]
+                for group in groups:
+                    if (not group.startswith("group:") or (owner, group) in self.shared
+                            or group in target.exclude_places
+                            or target.include_places and group not in target.include_places):
+                        raise ValueError("共群需要唯一的助手渠道且在该渠道采集范围内")
+                    self.shared[owner, group] = primary
+
+    async def aclose(self):
+        await self.source.aclose()
+        for sender in self.senders.values():
+            await sender.client.aclose()
+
     # 游标 -------------------------------------------------------------
     def cursor(self):
         row = self.store.db.execute("SELECT value FROM qq_state WHERE key='cursor'").fetchone()
@@ -114,9 +147,7 @@ class QQAdapter:
     def reset_cursor(self):
         self.store.db.execute("DELETE FROM qq_state WHERE key='cursor'")
 
-    async def baseline(self):
-        """首次启动且 start_from=latest：跳过已有日志，只记位置，不送历史。"""
-        cursor = "0"
+    async def _latest(self, cursor):
         seen = {cursor}
         while True:
             page = await self.source.events(cursor, 1000)
@@ -129,21 +160,55 @@ class QQAdapter:
                 break
             if not progress:
                 raise SourceError("invalid_cursor", "QQ 历史页游标未前进")
-        self.set_cursor(cursor)
-        log.info("QQ 适配器首次启动，从事件游标 %s 之后开始读", cursor)
+        return cursor
+
+    async def baseline(self):
+        cursor = self.cursor()
+        saved = self.state.baselines()
+        missing = {(c, b.account) for c, b in self.bindings.items() if self.channels[c].enabled} - saved.keys()
+        # 旧库没有绑定表。保留大号和已入队渠道原有进度，新号只收本次定位以后的消息。
+        if cursor is not None and not saved:
+            for key in list(missing):
+                if self.channels[key[0]].seen_from == "owner" or self.store.db.execute(
+                        "SELECT 1 FROM pending WHERE channel=? LIMIT 1", (key[0],)).fetchone():
+                    saved[key] = "0"
+                    missing.remove(key)
+        latest = cursor is None and self.config.start_from == "latest"
+        if latest or (cursor is not None and missing):
+            floor = await self._latest(cursor or "0")
+        else:
+            floor = "0"
+        saved.update(dict.fromkeys(missing, floor))
+        with self.store.db:
+            self.store.db.execute("BEGIN IMMEDIATE")
+            self.store.db.executemany("INSERT OR IGNORE INTO qq_baselines VALUES(?,?,?)",
+                                      [(c, a, value) for (c, a), value in saved.items()])
+            if latest:
+                self.set_cursor(floor)
+        self.floors = saved
 
     # 收事件 -----------------------------------------------------------
+    def _floor(self, channel_id):
+        key = channel_id, self.bindings[channel_id].account
+        return int((self.floors or {}).get(key, "0"))
+
     def seen(self, channel_id, dedup_key):
         return self.store.db.execute("SELECT 1 FROM pending WHERE channel=? AND dedup_key=?",
                                      (channel_id, dedup_key)).fetchone() is not None
 
-    async def fetch_attachments(self, channel_id, message_id, *, account=None, filename=None, quiet_stickers=False):
+    async def fetch_attachments(self, channel_id, message_id, *, account=None, filename=None,
+                                quiet_stickers=False, skip_asset_ids=None, downloaded_ids=None,
+                                raise_list_errors=False, defer_transient=False):
         binding = self.bindings[channel_id]
         if account is not None and account != binding.account:
             raise AgentError("not_found", "该账号与消息渠道不匹配")
-        return await fetch_attachments(self.source, self.files_root, channel_id, binding.account,
-                                       message_id, self.config.attachment_max_bytes,
-                                       filename=filename, quiet_stickers=quiet_stickers)
+        return await fetch_attachments(
+            self.source, self.files_root, channel_id, binding.account,
+            message_id, self.config.attachment_max_bytes,
+            filename=filename, quiet_stickers=quiet_stickers,
+            skip_asset_ids=skip_asset_ids, downloaded_ids=downloaded_ids,
+            raise_list_errors=raise_list_errors, defer_transient=defer_transient,
+        )
 
     def _state(self, page, key):
         if key in page:
@@ -194,7 +259,7 @@ class QQAdapter:
             return False
         return True
 
-    async def _map_event(self, event, page):
+    async def _map_event(self, event, page, pending_attachments=None):
         event_type = event.get("type")
         if event_type not in {"message.created", "message.updated", "message.recalled"}:
             return None
@@ -204,7 +269,20 @@ class QQAdapter:
         if not route or not message or not message.get("id") or not message.get("conversationId"):
             return None
         binding, channel = route
+        if not channel.enabled:
+            return None
         conversation = str(message["conversationId"])
+        primary = self.shared.get((channel.id, conversation))
+        fallback = False
+        # 新号基线之前的共群消息只可能由大号补送。
+        if primary and int(event["id"]) > self._floor(primary):
+            if event.get("origin") == "catchup":
+                stamp = parse_timestamp(message.get("timestamp") or event.get("occurredAt")).timestamp()
+                fallback = self.state.during_outage(primary, stamp, self.config.fallback_catchup_s)
+                if not fallback and not self.config.forward_history:
+                    return None
+            if primary in self.online and not fallback:
+                return None
         if binding.include_places and conversation not in binding.include_places:
             return None
         if conversation in binding.exclude_places:
@@ -233,7 +311,7 @@ class QQAdapter:
                 previous = content_digest({}, old[0], None)
         if updating and previous is None:
             return None
-        if not (previous and (updating or recalled)) and not self._forward_origin(event, message):
+        if not (previous and (updating or recalled)) and not fallback and not self._forward_origin(event, message):
             return None
         if conversation.startswith("group:"):
             place_kind = "group"
@@ -284,47 +362,102 @@ class QQAdapter:
         if isinstance(hints, list):
             kinds.update(kind for hint in hints if isinstance(hint, dict)
                          and isinstance(kind := hint.get("kind"), str) and kind in MEDIA_KINDS)
+        downloaded_ids = []
         if (updating or not raw.passive_system) and (kinds or hints):
             batch = await self.fetch_attachments(channel.id, message["id"], filename=attachment_name(message),
-                                                 quiet_stickers=True)
+                                                 quiet_stickers=True, downloaded_ids=downloaded_ids)
             raw.content.extend(result.content for result in batch.items if result.content is not None)
-            if kinds & {"file", "image", "video"}:
+            if kinds & {"file", "image", "video", "voice"}:
                 statuses = [STATUS_TEXT[result.status] for result in batch.items if result.status in STATUS_TEXT]
                 if statuses:
                     raw.content[0].text += "\n[" + "；".join(dict.fromkeys(statuses)) + "，可按消息编号补查]"
+            if (pending_attachments is not None and not raw.passive_system and not recalled
+                    and raw.dedup_key == original and self.config.attachment_pending_retry_delays_s
+                    and any(result.status == "pending" for result in batch.items)):
+                now = time.time()
+                pending_attachments.append({
+                    "channel": channel.id,
+                    "account": binding.account,
+                    "conversation_id": conversation,
+                    "message_id": message_id,
+                    "source_id": message_id,
+                    "place": raw.place.model_dump_json(),
+                    "sender": raw.sender.model_dump_json(),
+                    "from_self": int(raw.from_self),
+                    "occurred_at": raw.occurred_at.isoformat(),
+                    "downloaded_ids": json.dumps(list(dict.fromkeys(downloaded_ids))),
+                    "attempts": 0,
+                    "next_retry_at": now + self.config.attachment_pending_retry_delays_s[0],
+                    "created_at": now,
+                })
         if recalled or raw.dedup_key == original + ":recall":
             page[state_key] = "recalled"
         elif updating or previous is None:
             page[state_key] = digest
         return channel.id, raw
 
-    def _commit_page(self, mapped, next_cursor, state):
+    def _is_recalled(self, account, conversation_id, message_id, channel_id):
+        state_key = json.dumps(["message", account, conversation_id, message_id])
+        row = self.store.db.execute("SELECT value FROM qq_state WHERE key=?", (state_key,)).fetchone()
+        if row and row[0] == "recalled":
+            return True
+        return self.seen(channel_id, f"{channel_id}:{message_id}:recall")
+
+    def _place_allowed(self, channel_id, account, conversation_id):
+        channel = self.channels.get(channel_id)
+        binding = self.bindings.get(channel_id)
+        if not channel or not binding or not channel.enabled or binding.account != account:
+            return False
+        if binding.include_places and conversation_id not in binding.include_places:
+            return False
+        if conversation_id in binding.exclude_places:
+            return False
+        return True
+
+    def _commit_page(self, mapped, next_cursor, state, pending_attachments=()):
         # kit 的连接默认自动提交，因此显式开启事务。事务中不等待网络或让出执行权。
+        pending_by_key = {(item["channel"], item["message_id"]): item for item in pending_attachments}
         with self.store.db:
             self.store.db.execute("BEGIN IMMEDIATE")
             for channel_id, raw in mapped:
                 if not self.seen(channel_id, raw.dedup_key):
                     self.store.enqueue(channel_id, raw)
+                    record = pending_by_key.get((channel_id, raw.dedup_key.removeprefix(f"{channel_id}:")))
+                    if record is not None:
+                        self.state.upsert_pending_attachment(record)
+                elif raw.dedup_key.endswith(":recall"):
+                    message_id = raw.dedup_key.removeprefix(f"{channel_id}:").removesuffix(":recall")
+                    self.state.delete_pending_attachment(channel_id, message_id)
+            for key, value in state.items():
+                if value == "recalled":
+                    parts = json.loads(key)
+                    if len(parts) == 4 and parts[0] == "message":
+                        route = self.routes.get(parts[1])
+                        if route:
+                            self.state.delete_pending_attachment(route[1].id, parts[3])
             self.store.db.executemany("INSERT OR REPLACE INTO qq_state VALUES(?,?)", state.items())
             if next_cursor:
                 self.set_cursor(next_cursor)
 
     async def poll_once(self, *, seen=()):
         """读一页；返回是否还有下一页。"""
-        cursor = self.cursor()
-        if cursor is None and self.config.start_from == "latest":
+        if self.floors is None:
             await self.baseline()
-            cursor = self.cursor()
+        cursor = self.cursor()
         after = cursor if cursor is not None else "0"
         page = await self.source.events(after, self.config.page_limit)
         next_cursor = page.get("nextCursor")
         progress = advancing_cursor(after, next_cursor) and str(next_cursor) not in seen
         mapped = []
+        pending_attachments = []
         events = page.get("items", [])
         state = self._index_page(events)
         for event in events:
             try:
-                result = await self._map_event(event, state)
+                route = self.routes.get(event.get("accountId"))
+                if route and (floor := self._floor(route[1].id)) and int(event["id"]) <= floor:
+                    continue
+                result = await self._map_event(event, state, pending_attachments)
             except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
                 # 只跳过无法转换的单条事件，不记录正文。
                 event_id = event.get("id") if isinstance(event, dict) else None
@@ -333,15 +466,112 @@ class QQAdapter:
             if result is not None:
                 mapped.append(result)
         saved_cursor = next_cursor if progress else (after if cursor is None and not page.get("hasMore") else None)
-        self._commit_page(mapped, saved_cursor, state)
+        self._commit_page(mapped, saved_cursor, state, pending_attachments)
         self.last_ok, self.last_error = time.monotonic(), None
         if page.get("hasMore") and not progress:
             raise SourceError("invalid_cursor", "QQ 事件页游标未前进")
         return bool(page.get("hasMore")) and progress
 
+    async def retry_pending_attachments(self):
+        delays = self.config.attachment_pending_retry_delays_s
+        if not delays:
+            return 0
+        rows = self.state.due_pending_attachments(time.time(), self.config.attachment_pending_batch_limit)
+        enqueued = 0
+        for (channel_id, account, conversation_id, message_id, source_id,
+             place_json, sender_json, from_self, _occurred_at, downloaded_ids_json,
+             attempts, _next_retry_at, _created_at) in rows:
+            if (not self._place_allowed(channel_id, account, conversation_id)
+                    or self._is_recalled(account, conversation_id, message_id, channel_id)):
+                with self.store.db:
+                    self.state.delete_pending_attachment(channel_id, message_id)
+                continue
+            known_ids = list(dict.fromkeys(json.loads(downloaded_ids_json)))
+            new_ids = []
+            transient_error = False
+            try:
+                batch = await self.fetch_attachments(
+                    channel_id, message_id, account=account, quiet_stickers=True,
+                    skip_asset_ids=set(known_ids), downloaded_ids=new_ids,
+                    raise_list_errors=True, defer_transient=True,
+                )
+            except (SourceError, AgentError, OSError) as exc:
+                transient_error = True
+                batch = None
+                detail = exc.code if isinstance(exc, SourceError) else (
+                    exc.error.code if isinstance(exc, AgentError) else type(exc).__name__)
+                log.warning("补扫 QQ 待就绪附件失败（%s/%s）：%s", channel_id, message_id, detail)
+            new_parts = [item.content for item in batch.items if item.content is not None] if batch is not None else []
+            has_pending = transient_error or (
+                batch is not None and any(item.status in ("pending", "storage_error") for item in batch.items)
+            )
+            merged_ids = list(dict.fromkeys([*known_ids, *new_ids]))
+            supplement = None
+            if new_parts:
+                digest = hashlib.sha256(
+                    json.dumps([f"{channel_id}:{message_id}",
+                                sorted(part.path for part in new_parts if part.path)]).encode()
+                ).hexdigest()
+                supplement_key = f"{channel_id}:attachment-update:{digest}"
+                supplement = RawEvent(
+                    dedup_key=supplement_key,
+                    occurred_at=datetime.now(timezone.utc),
+                    seen_from=self.channels[channel_id].seen_from,
+                    from_self=bool(from_self),
+                    place=Place.model_validate_json(place_json),
+                    sender=Sender.model_validate_json(sender_json),
+                    reply_to=source_id,
+                    content=[RawContent(type="text", text="[补收附件]"), *new_parts],
+                )
+            next_attempt = attempts + 1
+            with self.store.db:
+                self.store.db.execute("BEGIN IMMEDIATE")
+                if supplement is not None and not self.seen(channel_id, supplement.dedup_key):
+                    self.store.enqueue(channel_id, supplement)
+                    enqueued += 1
+                if not has_pending or next_attempt >= len(delays):
+                    self.state.delete_pending_attachment(channel_id, message_id)
+                else:
+                    self.state.update_pending_attachment(
+                        channel_id, message_id,
+                        downloaded_ids=json.dumps(merged_ids),
+                        attempts=next_attempt,
+                        next_retry_at=time.time() + delays[next_attempt],
+                    )
+        return enqueued
+
     async def refresh_health(self):
         body = await self.source.health()
         self.account_states = body.get("accounts") or {}
+        self.online.clear()
+        if not self.shared:
+            return
+        # 只比较共群助手的采集和隧道状态，忽略时间戳等字段。
+        snapshot = {}
+        for primary in set(self.shared.values()):
+            state = self.account_states.get(self.bindings[primary].account) or {}
+            snapshot[primary] = (state.get("state"), (state.get("tunnel") or {}).get("state"))
+
+        if snapshot != self._accounts_snapshot or time.monotonic() >= self._accounts_due:
+            try:
+                items = (await self.source.get("/v1/accounts"))["items"]
+                self._accounts = {item["id"]: item for item in items}
+                interval = self._accounts_refresh_s
+            except (SourceError, KeyError, TypeError) as exc:
+                log.warning("QQ 助手连接状态不可用，由大号接管：%s", type(exc).__name__)
+                self._accounts = {}
+                interval = self._accounts_retry_s
+            self._accounts_snapshot = snapshot
+            self._accounts_due = time.monotonic() + random.uniform(*interval)
+
+        for primary, (state, tunnel) in snapshot.items():
+            account = self.bindings[primary].account
+            info = self._accounts.get(account, {})
+            if (self.channels[primary].enabled and account not in self.push_errors
+                    and state in ("live", "catchup") and tunnel in (None, "disabled", "connected")
+                    and info.get("status") == "online" and info.get("collectionState") in ("live", "catchup")):
+                self.online.add(primary)
+            self.state.update_fallback(primary, primary in self.online)
 
     async def flush(self, *, max_batches=None):
         async def send(channel):
@@ -382,6 +612,12 @@ class QQAdapter:
             self.last_error = type(exc).__name__
             log.warning("QQ 适配器存储失败，下一轮重试：%s", self.last_error)
         await self.flush(max_batches=page_batches)
+        try:
+            if await self.retry_pending_attachments():
+                await self.flush(max_batches=page_batches)
+        except (sqlite3.Error, OSError) as exc:
+            self.last_error = type(exc).__name__
+            log.warning("QQ 适配器补扫存储失败，下一轮重试：%s", self.last_error)
 
     async def run(self):
         while True:

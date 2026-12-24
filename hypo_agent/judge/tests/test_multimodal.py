@@ -1,6 +1,7 @@
 import asyncio
 import base64
 from datetime import timedelta
+from io import BytesIO
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -12,10 +13,12 @@ import pytest
 
 from hypo_agent.config.models import JudgeRouteConfig
 from hypo_agent.judge import media
-from hypo_agent.judge.decisions import build_request
+from hypo_agent.judge.decisions import _gemini_rejection, build_request
 from hypo_agent.judge.inputs import build_batch_questions, local_time
-from hypo_agent.schema import AgentError, Label, Place, RawEvent, Sender, new_id
+from hypo_agent import followup
+from hypo_agent.schema import Task, FollowUp, AgentError, Label, Place, RawEvent, Sender, new_id
 from hypo_agent.switchboard import tagging
+from hypo_agent.switchboard.tests.test_cooldown_history import sent
 
 
 VIDEO = Path(__file__).with_name("fixtures") / "black-frame.mp4"
@@ -224,7 +227,9 @@ async def test_gemini_retries_media_400_as_text_with_original_timeout(ctx, monke
         requests.append((body, request.extensions["timeout"]["write"], len(request.content)))
         if isinstance(body["input"], list):
             encoded = body["input"][2]["data"]
-            return httpx.Response(400, json={"error": {"status": "INVALID_ARGUMENT", "message": encoded}})
+            return httpx.Response(400, json={"error": {"status": "INVALID_ARGUMENT", "message":
+                f"Unsupported image\nhttps://private.invalid/path key=hidden-value api_key=short Bearer sensitive fixture-only {encoded} "
+                + "详情" * 100 + "结尾"}})
         return gemini_success(body)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
@@ -239,7 +244,9 @@ async def test_gemini_retries_media_400_as_text_with_original_timeout(ctx, monke
     assert text_timeout == 12
     assert not ctx.judge._circuit().consecutive_failures
     assert "HTTP 400，附件数=1，MIME=image/png，原因=INVALID_ARGUMENT" in caplog.text
-    assert blocks[2]["data"] not in caplog.text
+    assert "详情=Unsupported image" in caplog.text
+    assert all(value not in caplog.text for value in (
+        "private.invalid", "hidden-value", "short", "sensitive", "fixture-only", blocks[2]["data"][:16], "结尾"))
 
 
 @pytest.mark.parametrize("valid_media", [True, False])
@@ -348,3 +355,155 @@ def test_gemini_size_limit_counts_attribution_and_base64_bytes(ctx, tmp_path, mo
     _, omitted = build_request(("matter",), inputs, cfg.judges, gemini=True)
     assert json.loads(json.loads(omitted)["input"]) == {"text": "图解", "attachments": "[图片：sample.png]"}
     assert "附件超出请求总上限" in caplog.text
+
+
+@pytest.mark.parametrize("fmt", ["GIF", "WEBP", "PNG"])
+def test_normalize_images_and_skip_corrupt(tmp_path, fmt, caplog):
+    bad, large, animated, heavy = [tmp_path / name for name in ("bad", "large", "animated", "heavy")]
+    bad.write_bytes(b"\x89PNG\r\n\x1a\ntruncated")
+    Image.new("RGB", (3200, 1600), "green").save(large, "PNG")
+    Image.new("RGB", (8, 8), "red").save(animated, fmt, save_all=True,
+        append_images=[Image.new("RGB", (8, 8), "blue")], duration=100)
+    Image.new("RGB", (1000, 800)).save(heavy, "BMP")
+    assert heavy.stat().st_size > media.IMAGE_BYTES
+    items = [media.MediaInput(media.AttachmentContext("image", path=p, root=tmp_path), "本批 ")
+             for p in (bad, large, animated, heavy)]
+    blocks = media.inline_content({"input": "说明"}, items)
+    assert "跳过无法解码" in caplog.text
+    assert len(blocks) == 7
+    for block, size, fmt in zip(blocks[2::2], [(1568, 784), (8, 8), (1000, 800)], ["PNG", "PNG", "JPEG"], strict=True):
+        with Image.open(BytesIO(base64.b64decode(block["data"]))) as image:
+            assert image.size == size and image.format == fmt
+            assert image.get_format_mimetype() == block["mime_type"]
+            assert not getattr(image, "is_animated", False)
+            if size == (8, 8):
+                assert image.convert("RGB").getpixel((0, 0))[0] > 240
+
+
+async def test_place_status_and_message_age_on_wire(ctx):
+    cfg, now = gemini_config(ctx), ctx.now()
+    cfg.judges.context_fields = ["history"]
+    cfg.judges.include_message_times = True
+    prior, earlier = await receive(ctx, now - timedelta(minutes=3), text="开课")
+    batch, event = await receive(ctx, now, text="出发")
+    tagging.recognize(ctx, batch, [event])
+
+    def public():
+        context = tagging.read_judge_context(ctx, batch, [event], cfg, evaluated_at=now)
+        plan = build_batch_questions(context, cfg.judges).matter
+        _, payload = build_request(plan.ids, plan.inputs, cfg.judges, gemini=True)
+        return json.loads(json.loads(payload)["input"])
+
+    assert "place_status" not in public()
+    sent(ctx, batch.place_key, now - timedelta(minutes=2))
+    for minutes, place in [(12, batch.place_key), (5, batch.place_key), (30, "other")]:
+        begin = now - timedelta(minutes=minutes)
+        followup.put(ctx, FollowUp(id=new_id("bat"), bat_id=new_id("bat"), place_key=place,
+            question_evt_id=earlier.id, probability=.9, tier="normal", timeout_s=3600,
+            started_at=begin, due_at=begin + timedelta(hours=1), created_at=begin))
+    for trace, status in [(prior.id, "running"), (prior.id, "done"), ("elsewhere", "running")]:
+        ctx.store.tasks.put(Task(id=new_id("tsk"), trace_id=trace, owner_node="director", title="工作",
+                                 brief="内容", status=status, updated_at=now))
+    result = public()
+    assert result["place_status"] == {"pending_followups": {"count": 2, "oldest_ago": "12m"},
+                                      "active_tasks": 1, "assistant_last_spoke_ago": "2m"}
+    assert "3m前" in result["history"] and "刚刚" in result["text"]
+    assert result["last_message_at"] == result["evaluated_at"]
+
+
+async def test_missing_place_query_does_not_block_decision(ctx, monkeypatch, caplog):
+    cfg, now = gemini_config(ctx), ctx.now()
+    batch, event = await receive(ctx, now - timedelta(minutes=3), text="消息")
+    tagging.recognize(ctx, batch, [event])
+    from hypo_agent.switchboard.batching import Batching
+    monkeypatch.delattr(Batching, "last_spoke")
+    context = tagging.read_judge_context(ctx, batch, [event], cfg, evaluated_at=now)
+    inputs = build_batch_questions(context, cfg.judges).matter.inputs
+    assert "place_status" not in inputs and "assistant_last_spoke_ago 不可用" in caplog.text
+    assert inputs["message_times"][0].endswith("3m前")
+
+
+def test_image_without_pillow_preserves_signature_behavior(tmp_path, monkeypatch):
+    path = picture(tmp_path / "picture.png")
+    monkeypatch.setattr(media, "Image", None)
+    item = media.MediaInput(media.AttachmentContext("image", path=path, root=tmp_path), "本批 ")
+    blocks = media.inline_content({"input": "说明"}, [item])
+    assert base64.b64decode(blocks[2]["data"]) == path.read_bytes()
+
+
+@pytest.mark.parametrize(("brand", "mime"), [(b"heic", "image/heic"), (b"mif1", "image/heif")])
+def test_heif_without_decoder_passes_only_within_budget(tmp_path, monkeypatch, brand, mime):
+    # An ISO BMFF file-type box exercises the real detector and missing-codec path.
+    data = b"\x00\x00\x00\x14ftyp" + brand + bytes(4) + brand
+    path = tmp_path / "picture.dat"
+    path.write_bytes(data)
+    item = media.MediaInput(media.AttachmentContext("image", path=path, root=tmp_path), "本批 ")
+    monkeypatch.setattr(media, "IMAGE_BYTES", len(data))
+    block = media.inline_content({"input": "说明"}, [item])[2]
+    assert block["mime_type"] == mime and base64.b64decode(block["data"]) == data
+    path.write_bytes(data + b"x")
+    assert media.inline_content({"input": "说明"}, [item]) == "说明"
+
+
+@pytest.mark.parametrize("header", [b"\xff\xd8\xff", b"GIF89a", b"RIFF0000WEBP", b"BM", b"II*\x00"])
+def test_invalid_native_images_are_not_passed_through(tmp_path, header):
+    path = tmp_path / "broken"
+    path.write_bytes(header)
+    item = media.MediaInput(media.AttachmentContext("image", path=path, root=tmp_path), "本批 ")
+    assert media.inline_content({"input": "说明"}, [item]) == "说明"
+
+
+def test_small_jpeg_orientation_is_applied():
+    original = Image.new("RGB", (12, 8), "green")
+    exif = original.getexif()
+    exif[0x0112] = 6
+    data = BytesIO()
+    original.save(data, "JPEG", exif=exif)
+    encoded, mime = media._normalize_image(data.getvalue(), "image/jpeg")
+    with Image.open(BytesIO(encoded)) as result:
+        assert result.size == (8, 12) and result.getexif().get(0x0112, 1) == 1
+        assert mime == result.get_format_mimetype() == "image/jpeg"
+
+
+def test_large_png_can_stay_lossless_after_resize():
+    original = Image.new("RGB", (2000, 1000), "green")
+    data = BytesIO()
+    original.save(data, "PNG", compress_level=0)
+    assert data.tell() > media.IMAGE_BYTES
+    encoded, mime = media._normalize_image(data.getvalue(), "image/png")
+    with Image.open(BytesIO(encoded)) as result:
+        assert result.size == (1568, 784) and len(encoded) <= media.IMAGE_BYTES
+        assert mime == result.get_format_mimetype() == "image/png"
+
+
+@pytest.mark.parametrize("budget", [2_000_000, 250_000])
+def test_noisy_image_jpeg_fits_even_after_quality_retries(monkeypatch, budget):
+    import random
+    edge = media.IMAGE_EDGE
+    noise = Image.frombytes("RGB", (edge, edge), random.Random(42).randbytes(edge * edge * 3))
+    first = BytesIO()
+    noise.save(first, "JPEG", quality=90)
+    assert first.tell() > budget
+    source = BytesIO()
+    noise.save(source, "BMP")
+    monkeypatch.setattr(media, "IMAGE_BYTES", budget)
+    encoded, mime = media._normalize_image(source.getvalue(), "image/bmp")
+    with Image.open(BytesIO(encoded)) as result:
+        assert len(encoded) <= budget and mime == result.get_format_mimetype() == "image/jpeg"
+        assert (result.width < edge) == (budget == 250_000)
+
+
+@pytest.mark.parametrize("status", [400, 413, 422])
+@pytest.mark.parametrize("echo", [
+    r'access_token=s123 client_secret=s123 password="my pass" auth=jpeg X-Credential=png passwd="quota exceeded"',
+    r'{\"api_key\":\"short123\",\"text\":\"聊天原文 image/webp\"}',
+    '{"text":"聊天原文","history":[{"text":"quota exceeded"}]}',
+    '"聊天原文 image/webp ' + 'private ' * 20 + '"',
+    '聊天原文 不要写入日志',
+    'text: quota exceeded 1234x1234 image/jpeg',
+])
+def test_rejection_only_keeps_diagnostics(status, echo):
+    message = f"Invalid JSON at input[2].inline_data.mime_type image/heic 3000x2000: {echo}"
+    response = httpx.Response(status, json={"error": {"message": message, "status": "INVALID_ARGUMENT"}})
+    assert _gemini_rejection(response) == (
+        "INVALID_ARGUMENT，详情=Invalid JSON input[2].inline_data.mime_type image/heic 3000x2000")

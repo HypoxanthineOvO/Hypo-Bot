@@ -101,6 +101,29 @@ async def test_empty_deny_and_cli(radar, tmp_path):
     assert not r.reads and not r.state.path.exists()
 
 
+@pytest.mark.parametrize("field", ["summary", "des", "digest", "description"])
+async def test_agent_link_without_biz_coverage(radar, field):
+    link = {"title": "新闻", "url": BASE + "/news?private=1", field: "AI 简介", "sourceName": "测试号"}
+    row = agent_message(1, GH, GH, "")
+    row["metadata"] = {"link": link}
+    excluded = dict(push(2), metadata={"app": {}, "link": dict(link, title="抽奖", url=BASE + "/ad")})
+    invalid = dict(push(3), metadata={"link": dict(link, url="https://example.com/s/news")})
+    result = await radar.run(dict(items=[row, excluded, invalid], nextCursor=None,
+                                  coverage={"databases": ["messages"], "partial": False}))
+    assert result["sent"] == 1 and not result["failures"]
+    text = radar.sent[0].text
+    assert all(value in text for value in ("新闻", "测试号", "AI 简介", BASE + "/news"))
+    assert "private" not in text
+
+
+async def test_app_takes_priority_over_link(radar):
+    row = push(1, local=True)
+    row["metadata"]["link"] = article("other")
+    radar.cfg.accounts = {"wechat-local": MPAccountConfig(allow=[GH])}
+    result = await radar.run(page(row))
+    assert result["sent"] == 1 and "AI 1" in radar.sent[0].text
+
+
 async def test_multi_filter_forward_and_paging(radar):
     r = radar
     r.cfg.accounts["wechat"].allow.extend(["peer", "group@chatroom"])
@@ -121,6 +144,8 @@ async def test_multi_filter_forward_and_paging(radar):
 @pytest.mark.parametrize("bad, failure", [
     (page(hasMore=True), "invalid_response"),
     (page(bizCoverage="partial"), "incomplete_history"),
+    (dict(items=[push(2)], nextCursor=None, coverage={"databases": ["messages"], "partial": True}),
+     "incomplete_history"),
     (503, "wechat_read_failed"),
     (page(push(2), nextCursor="p"), "invalid_response"),
     (page(push(2, place="peer")), "invalid_response"),
@@ -285,3 +310,73 @@ async def test_local_snapshot_articles(radar):
     assert [card.splitlines()[0] for card in result["preview"]] == ["头条", "次条", "AI older"]
     assert "AI 新闻" in result["preview"][0]
     assert result["preview"][0].endswith(BASE + "?__biz=abc&mid=12&idx=1&sn=a")
+
+
+async def test_opt_in_group_feed_survives_tg_confirmation_without_double_send(radar, tmp_path, monkeypatch):
+    from functools import partial
+    from unittest.mock import AsyncMock
+    from hypo_agent.config.proactive import XRadarConfig
+    from hypo_agent.proactive import cli
+    from hypo_agent.proactive.llm import LlmResponse
+    from hypo_agent.proactive.mp_radar import group_candidates
+    from hypo_agent.proactive.x_radar import run_x_radar
+
+    r = radar
+    await r.run(page(dict(push(1), timestamp=AT.isoformat())))
+    assert not r.state.recent_mp_candidates(AT)
+    r.cfg.feed_into_group_radar = True
+    cover = "https://mmbiz.qpic.cn/model.jpg"
+    row = push(2, article("model", thumbnailUrl=cover + "#crop"), article("ad", des="抽奖"))
+    await r.run(page(dict(row, timestamp=AT.isoformat())))
+    assert group_candidates(r.cfg, AT)[0]["thumbnail_url"] == cover
+    assert len(r.sent) == 2 and not r.state.pending_mp()
+    r.snapshot.proactive.x_radar = XRadarConfig(
+        enabled=True, model="test/select", group_routes=[{"target": "wechat:lab"}],
+        state_db_path=str(tmp_path / "group.db"))
+    url = BASE + "/model"
+    model = AsyncMock(return_value=LlmResponse(json.dumps({"highlights": [
+        dict(url=url, title="AI model", highlight="模型已开源", score=.9, worthy_for_group=True)
+    ]}), "radar", "test"))
+    monkeypatch.setattr(cli, "run_x_radar", partial(run_x_radar, model_invoke=model))
+    sender = AsyncMock(return_value=True)
+    result = await run_job("x_radar", r.snapshot, tmp_path, sender=sender, at=AT + timedelta(hours=1))
+    assert result["materials"][0]["source_kind"] == "mp"
+    assert result["materials"][0]["collected_at"] == AT.isoformat()
+    assert GH not in model.await_args.args[3]
+    sender.assert_awaited_once()
+    assert url in sender.await_args.args[2]
+    assert sender.await_args.kwargs["thumbnail_url"] == cover
+    assert not group_candidates(r.cfg, AT + timedelta(hours=25))
+    r.cfg.accounts["wechat"].deny = [GH]
+    assert not group_candidates(r.cfg, AT)
+
+
+def test_expand_cover_precedence(radar):
+    from hypo_agent.proactive.mp_radar import _expand
+
+    row = push(1, article("model", thumbnailUrl="https://localhost/cover"))
+    app = row["metadata"]["app"]
+    app["thumburl"] = "//cdn.example/app.jpg"
+    row["metadata"]["link"] = {"cover_1_1": "//cdn.example/link.jpg"}
+
+    def cover():
+        item, = _expand(radar.cfg, "wechat", GH, row, AT)
+        return item["thumbnail_url"]
+
+    assert cover() == "https://cdn.example/app.jpg"
+    del app["thumburl"]
+    assert cover() == "https://cdn.example/link.jpg"
+    app["items"][0]["cover"] = "//cdn.example/item.jpg"
+    assert cover() == "https://cdn.example/item.jpg"
+
+
+def test_secondary_article_does_not_inherit_headline_cover(radar):
+    from hypo_agent.proactive.mp_radar import _expand
+
+    row = push(1, article("first"), article("second"), article("third", cover="//cdn.example/third.jpg"))
+    row["metadata"]["app"]["thumburl"] = "//cdn.example/app.jpg"
+    row["metadata"]["link"] = {"cover": "//cdn.example/link.jpg"}
+    items = _expand(radar.cfg, "wechat", GH, row, AT)
+    assert [item["thumbnail_url"] for item in items] == [
+        "https://cdn.example/app.jpg", None, "https://cdn.example/third.jpg",
+    ]

@@ -8,9 +8,16 @@ import tempfile
 
 import httpx
 
-from adapters.kit.profile import adapter_settings
 from hypo_agent.brand import profile_path
 from hypo_agent.config import ConfigLoadError, load
+from hypo_agent.config.adapter_profile import adapter_settings
+from hypo_agent.config.adapter_specs import (
+    QQBotSpec,
+    QQSpec,
+    WechatSpec,
+    resolve_adapter_token,
+    resolve_adapter_url,
+)
 from hypo_agent.config.loader import REPO_DIR, expand_env, read_yaml, validate
 from hypo_agent.config.models import Channel
 from hypo_agent.config.runtime import ADAPTER_PORTS
@@ -56,14 +63,11 @@ def adapter_spec(name, directory, process, channels, data_dir, client, checks, p
         return ["--presets", str(path), "--files-dir", str(data_dir / "files")], bound
 
     if name == "qqbot":
-        from adapters.qqbot.config import QQBotConfig
-        model = QQBotConfig
+        model = QQBotSpec
     elif name == "wechat":
-        from adapters.wechat.config import WechatConfig, resolve_token, resolve_url
-        model = WechatConfig
+        model = WechatSpec
     else:
-        from adapters.qq.config import QQConfig, resolve_token, resolve_url
-        model = QQConfig
+        model = QQSpec
 
     path = process.config_file or directory / f"{name}.yaml"
     spec = adapter_settings(path, model, directory)
@@ -71,6 +75,9 @@ def adapter_spec(name, directory, process, channels, data_dir, client, checks, p
     if any(identifier not in channels for identifier in ids):
         raise AdapterPlanError("适配器绑定了未登记的渠道")
     bound = [channels[identifier] for identifier in ids]
+    if name == "qq":
+        for binding in spec.channels:
+            binding.check_role(channels[binding.channel_id].seen_from)
     args = [f"--{name}-config", str(path)]
     if name == "qqbot":
         args.extend(("--files-dir", str(data_dir / "files")))
@@ -83,12 +90,12 @@ def adapter_spec(name, directory, process, channels, data_dir, client, checks, p
         else:
             checks.append(Check("PASS", "QQ Bot 已配置凭据来源，网关状态可在启动后查看"))
     else:
-        url = local_http_url(resolve_url(spec))
+        url = local_http_url(resolve_adapter_url(name, spec))
         if url is None:
             raise AdapterPlanError("上游服务需要使用本机 HTTP(S) 地址")
         if probe_sources:
             targets = [binding.account for binding in spec.channels]
-            source_check(name, url, client, checks, targets, resolve_token(spec))
+            source_check(name, url, client, checks, targets, resolve_adapter_token(name, spec))
     return args, bound
 
 

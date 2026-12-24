@@ -1,6 +1,6 @@
 from typing import Literal
 from pydantic import Field, model_serializer
-from .base import WeChatReply, WeChatMentions, Model, Time, Place, Sender
+from .base import ReplyRef, Mentions, Model, Time, Place, Sender
 from .adapter_content import AdapterContent
 from .events import RawEvent
 from .raw_content import RawContent
@@ -15,14 +15,14 @@ class EventsResponse(Model):
 
 
 class AdapterSend(Model):
-    as_group: bool = Field(False, exclude_if=lambda v: not v, description="微信连续 2–99 张图片或视频成组发送")
+    as_group: bool = Field(False, exclude_if=lambda v: not v, description="连续 2–99 张图片或视频成组发送")
     snd_id: str
     place_id: str
     content: list[AdapterContent]
-    reply_to: WeChatReply | None = Field(default=None, exclude_if=lambda value: value is None,
-        description="同一微信会话内的可见 evt_id、微信消息 id 或含 messageId/serverId 的原消息引用")
-    mentions: WeChatMentions | None = Field(default=None, exclude_if=lambda value: value is None,
-        description="微信群成员 ID 列表或含 userIds、all、positions 的对象")
+    reply_to: ReplyRef | None = Field(default=None, exclude_if=lambda value: value is None,
+        description="同一会话内的可见 evt_id、渠道消息 id 或含 messageId/serverId 的原消息引用")
+    mentions: Mentions | None = Field(default=None, exclude_if=lambda value: value is None,
+        description="群成员 ID 列表或含 userIds、all、positions 的对象")
     topic: str | None = None
     disable_notification: bool | None = None
 
@@ -73,6 +73,11 @@ class AdapterCapabilities(Model):
     supports_topics: bool = False
     reports_members: bool = False
     render_markdown_plain: bool = False
+    adapter_kind: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    supports_refetch: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    supports_typing: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    supports_contact_requests: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    extensions: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
 
 
 class Health(Model):

@@ -1,17 +1,18 @@
 """Node access to registered files and on-demand retrieval of visible channel attachments."""
-import re
 from typing import Literal
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode
 
 from pydantic import Field, model_validator
 
 from hypo_agent.core.conversation import context_message, has_never_labels
 from hypo_agent.core.labels import event_labels, is_file_event, unique
-from hypo_agent.shared.attachments import AttachmentBatch, register_content
+from hypo_agent.inbox.attachments import AttachmentBatch
 from hypo_agent.inbox.media import STICKER_ATTACHMENT
-from hypo_agent.outbound.transport import AdapterFailure, call
 from hypo_agent.schema import (AdapterCapabilities, AgentError, ArchiveItem, ArchiveReadResult, Capability, CapabilityCallResult,
                                ContextMessagesArgs, Label, Model, Transport)
+from hypo_agent.shared.adapter_transport import AdapterFailure, call
+from hypo_agent.shared.attachments import register_content
+from hypo_agent.shared.channels import attachment_adapter, is_qqbot_channel
 from hypo_agent.store.timeline import event_place
 from .conversation import message_scope
 from .file_preview import preview
@@ -56,26 +57,6 @@ QQ_REFETCH = refetch_capability("qq", "QQ", "Hypo-QQ")
 REFETCH_CAPABILITIES = {"wechat": WECHAT_REFETCH, "qq": QQ_REFETCH}
 
 
-def attachment_adapter(channel, ctx=None, *, adapters=None):
-    endpoint = urlsplit(channel.endpoint)
-    # The stack binds each real adapter to its own configured port. Channel IDs are arbitrary.
-    adapters = ctx.config.current.adapters if ctx and endpoint.port else adapters
-    if adapters and endpoint.port:
-        matches = [name for name in ("qqbot", "qq", "wechat") if getattr(adapters, name).port == endpoint.port]
-        if len(matches) == 1:
-            return matches[0]
-    # Legacy deployments expose the channel path through a proxy.
-    for name in (endpoint.path.rstrip("/").rsplit("/", 1)[-1], channel.id):
-        parts = re.split(r"[-_.]", name.casefold())
-        if "qqbot" in parts or ("qq" in parts and "bot" in parts):
-            return "qqbot"
-        if "wechat" in parts:
-            return "wechat"
-        if "qq" in parts:
-            return "qq" if channel.seen_from == "owner" else "qqbot"
-    return None
-
-
 def require_visible_event(ctx, node, delivery, event):
     place = event_place(event)
     if not place:
@@ -118,9 +99,47 @@ def authorize_file_ref(ctx, node, delivery, ref):
     return item
 
 
-async def read_registered(ctx, node, delivery, ref):
+async def read_registered(ctx, node, delivery, ref, *, original=False,
+                          page_start=None, page_end=None, offset=None, limit=None):
     item = authorize_file_ref(ctx, node, delivery, ref)
-    item.data = await preview(ctx.store.path / "files", ref)
+    target_ref = ref
+    original_fetch_failed = False
+    if original and getattr(ref, "preview_only", False) and getattr(ref, "asset_id", None):
+        origin = ctx.store.events.get(ref.origin)
+        channel = next(
+            (c for c in ctx.config.current.channels.channels
+             if c.enabled and origin is not None and c.id == origin.channel_id),
+            None,
+        )
+        if origin is not None and channel is not None and attachment_adapter(channel, ctx) == "channel_v1":
+            try:
+                query = urlencode({"asset_id": str(ref.asset_id), "variant": "original"})
+                batch = await call(ctx, channel, "GET", f"/v1/channel/attachments?{query}", AttachmentBatch)
+                fetched = register_batch(
+                    ctx,
+                    origin.id,
+                    batch,
+                    asset_id=str(ref.asset_id),
+                    preview_only=False,
+                )
+                fid = next((entry.get("file_id") for entry in fetched.data.get("attachments", ()) if entry.get("file_id")), None)
+                if fid:
+                    target_ref = ctx.store.files.require(fid)
+                    item.id = target_ref.id
+                    item.labels = unique([*item.labels, *target_ref.labels])
+                else:
+                    original_fetch_failed = True
+            except AdapterFailure:
+                original_fetch_failed = True
+        else:
+            original_fetch_failed = True
+    elif original and getattr(ref, "preview_only", False):
+        original_fetch_failed = True
+    item.data = await preview(
+        ctx.store.path / "files", target_ref,
+        original=original, original_fetch_failed=original_fetch_failed,
+        page_start=page_start, page_end=page_end, offset=offset, limit=limit,
+    )
     return ArchiveReadResult(item=item)
 
 
@@ -132,13 +151,18 @@ def attachment_events(store, args, channels):
             for event in store.events.list(dedup_key=f"{channel_id}:{args.message_id}", limit=1)]
 
 
-def register_batch(ctx, event_id, batch):
+def register_batch(ctx, event_id, batch, *, asset_id: str | None = None, preview_only: bool | None = None):
     store = ctx.store
     with store.transaction():
         event = store.events.require(event_id)
         old_labels = unique(event_labels(store, event))
         by_path = {ref.path: ref for ref in store.files.list(origin=event_id, limit=None)}
         items = []
+        extra_meta = {}
+        if asset_id is not None:
+            extra_meta["asset_id"] = asset_id
+        if preview_only is not None:
+            extra_meta["preview_only"] = preview_only
         for result in batch.items:
             item = {"name": result.name, "status": result.status}
             if result.content and result.content.type in ("file", "image", "voice"):
@@ -146,7 +170,10 @@ def register_batch(ctx, event_id, batch):
                 ref = by_path.get(part.path)
                 if ref is None:
                     try:
-                        content, = register_content(ctx, event.channel_id, event.id, [part])
+                        content, = register_content(
+                            ctx, event.channel_id, event.id, [part],
+                            file_meta=extra_meta or None,
+                        )
                     except (AgentError, OSError, ValueError):
                         items.append({**item, "status": "storage_error"})
                         continue
@@ -164,6 +191,21 @@ def register_batch(ctx, event_id, batch):
         return CapabilityCallResult(status="ok", data={"evt_id": event.id, "attachments": items}, labels=labels)
 
 
+async def fetch_channel_v1_batch(ctx, channel, event_id: str, asset_id: str, variant: str = "original"):
+    query = urlencode({"asset_id": str(asset_id), "variant": variant})
+    try:
+        batch = await call(ctx, channel, "GET", f"/v1/channel/attachments?{query}", AttachmentBatch)
+    except AdapterFailure as exc:
+        raise AgentError(exc.error.code, exc.error.message, exc.error.retryable) from None
+    return register_batch(
+        ctx,
+        event_id,
+        batch,
+        asset_id=str(asset_id),
+        preview_only=(variant == "preview"),
+    )
+
+
 async def refetch(ctx, node, delivery, arguments, *, adapter):
     args = (WeChatFetchArgs if adapter == "wechat" else ReFetchArgs).model_validate(arguments)
     channels = {channel.id: channel for channel in ctx.config.current.channels.channels if channel.enabled}
@@ -175,7 +217,7 @@ async def refetch(ctx, node, delivery, arguments, *, adapter):
         target = attachment_adapter(channel, ctx)
         if not args.evt_id and target != adapter:
             continue
-        if target == "wechat" and event.dedup_key.startswith(f"{channel.id}:attachment-update:"):
+        if target in ("wechat", "qq") and event.dedup_key.startswith(f"{channel.id}:attachment-update:"):
             if not event.reply_to:
                 continue
             originals = ctx.store.events.list(dedup_key=f"{channel.id}:{event.reply_to}", limit=1)
@@ -202,7 +244,11 @@ async def refetch(ctx, node, delivery, arguments, *, adapter):
         try:
             if target == "qq":
                 capabilities = await call(ctx, channel, "GET", "/v1/capabilities", AdapterCapabilities)
-                if not capabilities.read_only:
+                if not capabilities.read_only and (
+                    channel.seen_from == "owner"
+                    or capabilities.supports_refetch is False
+                    or is_qqbot_channel(channel, capabilities)
+                ):
                     raise AgentError("invalid_request", "QQ Bot 不支持补拉附件，请使用已收录的文件或请对方重发")
             quality = getattr(args, "quality", None)
             batch = None

@@ -70,3 +70,11 @@ test("Ultra fallback stays within its quota pool and its name cannot be overridd
 test("missing Ultra credentials are classified as an authentication error", () => {
   assert.equal(classifyInferenceError(new Error("No credentials for google-ai-ultra")), "upstream_auth");
 });
+
+test("ACP silence and network disconnects keep distinct error categories", () => {
+  assert.equal(classifyInferenceError(new Error("ACP session/prompt silent for 45000ms")), "upstream_timeout");
+  assert.equal(classifyInferenceError(new Error('Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent": net/http: TLS handshake timeout')), "upstream_timeout");
+  assert.equal(classifyInferenceError(new Error('Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF')), "upstream_network");
+  assert.equal(classifyInferenceError(new Error("fetch failed: connect ECONNREFUSED 127.0.0.1:18320")), "upstream_network");
+  assert.equal(classifyInferenceError(new Error("Unexpected EOF while parsing JSON")), "inference_failed");
+});

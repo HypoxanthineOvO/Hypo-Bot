@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Periodic watchdog for configured systemd user services."""
+"""Periodic watchdog for configured systemd user/system services."""
 from __future__ import annotations
 
 import argparse
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import json
 import os
@@ -26,6 +27,7 @@ LIVENESS_THRESHOLD = 3
 
 COOLDOWN_SCHEDULE: tuple[int, ...] = (300, 900, 1800)  # 5m -> 15m -> 30m cap forever
 MAX_LOG_BYTES = 1024 * 1024
+SYSTEMCTL_SCOPES = ("user", "system")
 
 
 @dataclass
@@ -40,9 +42,27 @@ class WatchdogResult:
     log_lines: list[str] = field(default_factory=list)
 
 
-def _run_systemctl(args: Sequence[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+def resolve_scope(scope: str | None = None) -> str:
+    raw = scope if scope is not None else os.environ.get("HYPO_WATCHDOG_SYSTEMCTL_SCOPE", "user")
+    normalized = (raw or "user").strip().lower()
+    if normalized not in SYSTEMCTL_SCOPES:
+        raise ValueError(f"invalid systemctl scope: {raw!r} (expected 'user' or 'system')")
+    return normalized
+
+
+def build_systemctl_cmd(args: Sequence[str], *, scope: str | None = None) -> list[str]:
+    prefix = ["systemctl", "--user"] if resolve_scope(scope) == "user" else ["systemctl"]
+    return [*prefix, *args]
+
+
+def _run_systemctl(
+    args: Sequence[str],
+    *,
+    timeout: int = 30,
+    scope: str | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["systemctl", "--user", *args],
+        build_systemctl_cmd(args, scope=scope),
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -146,9 +166,10 @@ def run_watchdog(
     log_file: Path | None = None,
     core_db: Path | None = None,
     dry_run: bool = False,
+    scope: str | None = None,
     now_fn: Callable[[], float] = time.time,
-    runner: Callable[..., subprocess.CompletedProcess[str]] = _run_systemctl,
-    http_probe: Callable[..., int] = _http_probe,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    http_probe: Callable[..., int] | None = None,
 ) -> tuple[int, WatchdogResult]:
     """Inspect monitored units and calmly recover failed or dropped services."""
     resolved_state_dir = state_dir.expanduser()
@@ -163,6 +184,17 @@ def run_watchdog(
         res.log_lines.append(msg)
         append_logs(resolved_log_file, res.log_lines)
         return 0, res
+
+    try:
+        resolved_scope = resolve_scope(scope)
+    except ValueError as exc:
+        msg = f"[ERROR] {exc}"
+        res.log_lines.append(msg)
+        append_logs(resolved_log_file, res.log_lines)
+        return 1, res
+    if runner is None or runner is _run_systemctl:
+        runner = partial(_run_systemctl, scope=resolved_scope)
+    probe = _http_probe if http_probe is None else http_probe
 
     core_unit = os.environ.get("HYPO_WATCHDOG_CORE_UNIT") or CORE_UNIT
     monitored_units = tuple(os.environ.get("HYPO_WATCHDOG_UNITS", "").split()) or (core_unit,)
@@ -228,7 +260,7 @@ def run_watchdog(
             invocation_id = (row.get("InvocationID") or "").strip()
             url = os.environ.get("HYPO_WATCHDOG_CORE_URL") or os.environ.get("HYPO_AGENT_CORE_HEALTH_URL") or DEFAULT_CORE_HEALTH_URL
             try:
-                status = http_probe(url, timeout=5)
+                status = probe(url, timeout=5)
             except (OSError, HTTPException, ValueError) as exc:
                 status = None
                 probe_detail = type(exc).__name__
@@ -288,7 +320,13 @@ def run_watchdog(
 
         try:
             if action == "start":
-                runner(["reset-failed", unit], timeout=15)
+                reset_proc = runner(["reset-failed", unit], timeout=15)
+                if reset_proc.returncode != 0:
+                    reset_err = (reset_proc.stderr or "").strip().splitlines()
+                    reset_tail = f": {reset_err[-1]}" if reset_err else ""
+                    res.log_lines.append(
+                        f"[WARN] reset-failed {unit} rc={reset_proc.returncode}{reset_tail}"
+                    )
             action_proc = runner([action, unit], timeout=30)
             rc = action_proc.returncode
             stderr_msg = (action_proc.stderr or "").strip().splitlines()
@@ -325,12 +363,16 @@ def run_watchdog(
         res.log_lines.append(f"{prefix}[OK] checked {len(monitored_units)} units; 0 recoveries needed")
 
     append_logs(resolved_log_file, res.log_lines)
-    return int(bool(res.unhealthy_slots)), res
+    return int(bool(res.unhealthy_slots or res.failed)), res
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Hypo-Agent calm periodic systemd user watchdog")
+    parser = argparse.ArgumentParser(description="Hypo-Agent calm periodic systemd user/system watchdog")
     parser.add_argument("--dry-run", action="store_true", help="Report planned actions without modifying state or units")
+    parser.add_argument("--scope", choices=SYSTEMCTL_SCOPES, default=None,
+                        help="systemd scope ('user' or 'system'; overrides HYPO_WATCHDOG_SYSTEMCTL_SCOPE)")
+    parser.add_argument("--system", dest="scope", action="store_const", const="system",
+                        help="Shorthand for --scope system")
     parser.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR, help="Directory for pause sentinel, state.json, and watchdog.log")
     parser.add_argument("--state-file", type=Path, default=None, help="Override path to state JSON file")
     parser.add_argument("--log-file", type=Path, default=None, help="Override path to watchdog log file")
@@ -343,6 +385,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         core_db=args.core_db,
         log_file=args.log_file,
         dry_run=args.dry_run,
+        scope=args.scope,
     )
     for line in result.log_lines:
         print(line)

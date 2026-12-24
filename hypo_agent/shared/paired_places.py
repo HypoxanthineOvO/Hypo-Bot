@@ -5,9 +5,14 @@ import re
 PRIVATE_NAME = re.compile(r"wxid[_-]|@chatroom|\b[0-9a-f]{16,}\b|[{}]", re.IGNORECASE)
 
 
-def opaque_place_title(title, place_key):
+def opaque_place_title(title, place_key, *, kind=None):
     title = title.strip()
-    return not title or title in (place_key, place_key.partition(":")[2]) or bool(PRIVATE_NAME.search(title))
+    if not title or title in (place_key, place_key.partition(":")[2]):
+        return True
+    # Prefer structured metadata when available; fall back to legacy identifier heuristic.
+    if kind == "synthetic":
+        return True
+    return bool(PRIVATE_NAME.search(title))
 
 
 def paired_place_key(store, place_key: str) -> str | None:
@@ -50,6 +55,28 @@ def paired_assistant_place(ctx, place_key: str) -> str | None:
     if paired and paired_owner_place(ctx, paired) == place_key:
         return paired
     return None
+
+
+def channel_pairs(ctx) -> dict[str, str]:
+    """Symmetric channel pairing map merging channels.paired_with and routing.stand_in.channel_pairs."""
+    cfg = ctx.config.current
+    pairs = dict(cfg.channels.pairings())
+    channels = {ch.id: ch for ch in cfg.channels.channels}
+    candidates: dict[str, set[str]] = {}
+    for left, right in cfg.routing.stand_in.channel_pairs.items():
+        if left in pairs or right in pairs:
+            continue
+        source, target = channels.get(left), channels.get(right)
+        if not source or not target or source.seen_from == target.seen_from:
+            continue
+        candidates.setdefault(left, set()).add(right)
+        candidates.setdefault(right, set()).add(left)
+    for src, targets in candidates.items():
+        if len(targets) == 1:
+            peer = next(iter(targets))
+            if len(candidates.get(peer, ())) == 1:
+                pairs[src] = peer
+    return pairs
 
 
 def stand_in_pairs(ctx):

@@ -1,16 +1,16 @@
-# QQ 适配器（Hypo-QQ，只收不发）
+# QQ 双号适配器（Hypo-QQ）
 
-从本机 Hypo-QQ 服务读 QQ 消息，转成原始事件送给核心。对核心提供 `POST /v1/send`、`GET /v1/send/{snd_id}`、`GET /v1/capabilities`、`GET /v1/health` 和 `GET /v1/qq/attachments`。本版本**只收不发**：所有渠道都报告 `read_only`，发送接口一律拒绝。
+从本机 Hypo-QQ 服务读 QQ 消息，转成原始事件送给核心。对核心提供 `POST /v1/send`、`GET /v1/send/{snd_id}`、`GET /v1/capabilities`、`GET /v1/health` 和 `GET /v1/qq/attachments`。`qq_owner` 永久只读。`qq` 可按白名单发送和撤回，默认只读。
 
 适配器沿用[微信适配器](../wechat/README.md)的轮询和投递结构，按 Hypo-QQ 的会话 ID 和消息字段映射事件。
 
 ## 使用个人配置包
 
-把 [渠道示例](channels.example.yaml) 的列表追加到 `hypo-bot.yaml` 的 `channels.channels`，将 token 占位符换成独立环境变量引用并在启动环境设置。将 [适配器示例](qq.example.yaml) 复制为配置包里的 `qq.yaml`，核对每个 `channel_id` 都有对应的 `id`。个人 QQ 只读，保留 send_enabled: false。官方机器人另用 qqbot。
+把 [渠道示例](channels.example.yaml) 的列表追加到 `hypo-bot.yaml` 的 `channels.channels`，将 token 占位符换成独立环境变量引用并在启动环境设置。将 [适配器示例](qq.example.yaml) 复制为配置包里的 `qq.yaml`，核对每个 `channel_id` 都有对应的 `id`。同一渠道编号只能绑定一次。使用小号接收时，勿同时为旧 qqbot 登记 qq。
 
 ```yaml
 adapters:
-  qq: {enabled: true, port: 18424, config_file: qq.yaml}
+  qq: {enabled: true, port: 18434, config_file: qq.yaml}
 ```
 
 保留已有的 `adapters.sim`。运行 `uv run hypo-bot doctor --profile "$profile"` 后由 `up` 启动。下文的分文件配置和独立启动命令仅供手工部署，避免重复启动同一适配器。
@@ -20,18 +20,23 @@ adapters:
 | channel | Hypo-QQ 账号 | 数据源 | self_account |
 |---|---|---|---|
 | `qq_owner`（你的号） | `qq-local` | Windows QQNT 本地库只读 | 本人 QQ 稳定 ID（占位，见下） |
+| `qq`（助手） | `qq-small` | Milky 1.3 | 助手 QQ 号（字符串） |
 
-本适配器接本人大号。助手的 QQ 官方机器人由 [QQ Bot 适配器](../qqbot/README.md) 收发，渠道编号为 `qq`。若改为经 Hypo-QQ 的 `qq-bot-official` 账号只读采集机器人消息，可在核心登记 `seen_from: assistant` 的渠道并在 `qq.yaml` 添加绑定，渠道编号不要与 `qq` 重复。
+共群在大号绑定的 `suppress_places_when_channel_healthy.qq` 中逐一列出。助手在 `GET /v1/accounts` 中为 `online`、采集为 `live` 或 `catchup` 且推送正常时，大号跳过这些群。离线时大号接管实时消息，补收只保留最近 `fallback_catchup_s` 秒内符合故障时间范围的消息，默认 120 秒。小号读不到的群不要加入此列表。
+
+配置共群后，每轮读取本地 `GET /v1/health`。助手采集离开 `live` 或 `catchup`、隧道异常时，大号当轮接管。启动和助手采集或隧道状态变化时立即查询 `GET /v1/accounts`，状态稳定时每隔 60～120 秒随机刷新一次。若仅账号接口显示离线，要到下次刷新才能发现。查询失败时大号当轮接管，15～30 秒后随机重试，期间状态变化会立即重试。
+
+已有库新增小号时，适配器先定位日志末尾，单独保存渠道和账号的起点。大号仍从原游标续读。首次建库按 `start_from` 执行，切号时无需清除游标。
 
 `self_account` 填该账号自己发消息时的 `senderId`；配置示例中用的是占位符。
 
-`place.id` 保留 Hypo-QQ 的 `conversationId`（群聊为 `group:<群号>`，私聊为 `c2c:<uid>`）。例如，核心将 `qq_owner` 渠道的 `group:1000000021` 记为 `qq_owner:group:1000000021`。群聊、私聊优先按前缀判定；前缀不认识才查会话列表（`/v1/accounts/{id}/conversations`）的 `kind`，仍不能判定时记录日志并跳过该条。发送者账号取 `senderId`，显示名优先用备注，其次用昵称，都没有时用 ID。
+`place.id` 保留 Hypo-QQ 的 `conversationId`（群聊为 `group:<群号>`，私聊为 `c2c:<uid>`）。例如，核心将 `qq_owner` 渠道的 `group:1004452001` 记为 `qq_owner:group:1004452001`。群聊、私聊优先按前缀判定；前缀不认识才查会话列表（`/v1/accounts/{id}/conversations`）的 `kind`，仍不能判定时记录日志并跳过该条。发送者账号取 `senderId`，显示名优先用备注，其次用昵称，都没有时用 ID。
 
 ## 分文件配置
 
 以下示例用 `$private` 表示仓库外已有的私有部署目录，Core 与适配器均使用 `--config-dir "$private/config"`。仓库的分文件示例含演示令牌与 fixture，不能直接作为真实部署配置。请核对数据、初始资料与提示词路径。
 
-1. 把 [channels.example.yaml](channels.example.yaml) 里的 `qq_owner` 渠道并入 `$private/config/channels.yaml`。`token` 是核心和适配器之间的令牌，由你自己生成，不是 Hypo-QQ 的令牌；分文件配置不会展开环境变量，请只在私有副本中填写。
+1. 把 [channels.example.yaml](channels.example.yaml) 里的 `qq_owner` 和 `qq` 渠道并入 `$private/config/channels.yaml`。`token` 是核心和适配器之间的令牌，由你自己生成，不是 Hypo-QQ 的令牌；分文件配置不会展开环境变量，请只在私有副本中填写。
 2. 把 [qq.example.yaml](qq.example.yaml) 复制成 `$private/config/qq.yaml`，按需调整：
    - `owner_accounts` / `owner_names`：判定提到本人（`mentions_owner`）。Hypo-QQ 从 QQNT 的 @ 元素解出结构化 `mentions`（`users` / `userIds` / `uids` 及 `self`），适配器用 `owner_accounts` 匹配被 @ 的 ID，`seen_from: owner` 的渠道自动包含自己的 `self_account`；另外按 `owner_names` 中的称呼匹配正文，少于 2 个字的称呼会被忽略。@所有人本身不算点名。
    - `assistant_accounts` / `assistant_names`：同理，判定提到助手（`mentions_assistant`）。`seen_from: assistant` 的渠道自动包含自己的 `self_account`，数据源报告的 `mentions.self` 和引用助手的消息也算。
@@ -39,16 +44,16 @@ adapters:
    - `start_from`：首次启动没有读取位置时，`latest`（默认）只从现在开始收，`beginning` 从事件日志开头补读。
    - `forward_history`：默认 `false`，转发 `live`（含缺少 `origin` 的事件）和补收窗口内的 `catchup`。改成 `true` 时也转发 `initial_import` 和其余历史事件。
    - `recent_catchup_s`：补收窗口默认 1800 秒，允许配置为 0 至 86400 秒，设为 0 可关闭。按事件的 `occurredAt` 计算，缺失时用消息的 `timestamp`。无时区的时间按 UTC 解析。超过窗口或比当前时间快 60 秒以上时，记录 INFO 并推进游标。
-   - `send_enabled`：只能是 `false`，写 `true` 时配置校验直接失败。
+   - `send_enabled`：兼容字段，不能单独授权。保持默认 `false`。
 3. Hypo-QQ 令牌**不写进任何配置**，按 Hypo-QQ 客户端约定查找，先找到的生效：`qq.yaml` 的 `token_file` 路径 → 环境变量 `HYPO_QQ_TOKEN_FILE` → `HYPO_QQ_TOKEN` → 客户端配置（`HYPO_QQ_CLIENT_CONFIG`，默认 `~/.config/hypo-qq/client.toml`）里的 `token_file`。地址同理：`url` → `HYPO_QQ_URL` → 客户端配置 → `http://127.0.0.1:6280`。地址必须是 HTTP(S) 回环地址，主机仅允许 `127.0.0.0/8`、`[::1]` 或 `localhost`。
 
 ## 启动
 
-微信适配器用 18423，本适配器用**18424**（互不冲突）：
+命令行默认端口为 18424，示例使用 18434，与渠道 endpoint 和配置包保持一致。
 
 ```bash
 uv run python -m adapters.qq --config-dir "$private/config" --qq-config "$private/config/qq.yaml" \
-  --data-dir "$private/qq" --core-url http://127.0.0.1:18420 --port 18424
+  --data-dir "$private/qq" --core-url http://127.0.0.1:18420 --port 18434
 ```
 
 适配器只监听 127.0.0.1，关闭了 access log。读取位置和待送事件存在 `--data-dir` 下的 `adapter.db`，不碰核心的数据库。
@@ -77,15 +82,19 @@ uv run python -m adapters.qq --config-dir "$private/config" --qq-config "$privat
 核心可按一个可见场所调用 `qq.messages`、`qq.search`、`qq.message`、`qq.context`。原库消息保留完整编号，结果不会触发收件。按可见事件查单条消息不会扩大到整个会话。收到 `INVALID_CURSOR` 时移除 cursor，从第一页重新查询。
 `qq.members` 返回群内历史发言人。主主任还可以调用 `qq.contacts`、`qq.conversations`、`qq.resolve_target` 查整号名录与候选对象。
 
-## 只读限制
+## 收发权限
 
-1. **没有发送代码**：`POST /v1/send` 直接返回 403 `forbidden`（消息里写明 read_only），不记录、不排队，也不调用 Hypo-QQ。`GET /v1/send/{snd_id}` 一律返回 `not_seen`。
-2. **能力**：所有渠道都报告 `read_only: true`、`can_send: false`、`can_send_file: false`、`can_send_voice: false`。按接口设计，核心不向 read_only 渠道发消息。
-3. **配置开关**：`send_enabled` 的类型只允许 `false`，写成 `true` 时启动失败。即使在内存里强行改成 true，也没有任何代码会读它去发送。
-4. **传输层拦截**：连接 Hypo-QQ 的 httpx 客户端外面包了 `ReadOnlyTransport`。只允许 GET 读取和 `POST /v1/accounts/{account}/resolve-target` 只读解析。发送、ACK 和 webhook 请求均在发出之前被拒绝。
-5. **不持有机器人凭据**：适配器只持有 Hypo-QQ 的只读令牌，没有 QQ 官方机器人的 AppSecret，也无从替它发送。
+大号永久只读，配置 `allow_send: true` 或 `send_token_file` 会导致启动失败。采集和原库查询使用独立的 `ReadOnlyTransport`，仅允许 GET 读取和指定账号的只读名称解析。
 
-测试会断言：几种配置下发送都被拒绝，收件轮询全部使用 GET，解析名称不会调用任何写接口。
+小号的配置校验要求 `allow_send: true` 同时指定独立的 `send_token_file` 与 `send_allowlist`（或显式 `send_allow_all: true`）。白名单填写 `group:群号` 或 `c2c:QQ号`。图片、视频、文件、语音和贴纸还需 `allow_send_files: true`。示例默认关闭外发。要启用小号，请在私有副本中填写小号专用的发送令牌文件路径，替换白名单，并打开相应开关。发送令牌不能与采集令牌相同。
+
+启用文件或本机贴纸前，在 **Hypo-QQ** 的 `qq-small` 账号下设置 `send_media_roots`，覆盖核心 `data/files` 和 `data/stickers` 的实际绝对路径。目录、上级路径和文件本身都不能是符号链接。QQ 私聊目标用 `c2c:<QQ号>`，引用与撤回用 `milky:friend:<QQ号>:<序号>`。
+
+核心通过 `outbox.send` 指定 `qq:group:群号` 或 `qq:c2c:QQ号`。同会话 `reply_to` 和群内 `mentions` 附在首段非空文字。图片和视频使用 `file`，设 `as_file: true` 可按普通文件发送，音频设 `as_voice: true` 发语音。贴纸可使用目录中的本机图片或 QQ 收藏编号，链接使用 `link`。
+
+`POST /qq/v1/send` 将分段计划和回执写入 `adapter.db`。同一 `snd_id` 改内容会返回 409。用 `GET /qq/v1/send/{snd_id}` 续查已提交任务，确认前段成功后才会继续发送。出现 `needs_review` 或提交结果不明时停止，须人工核对，切勿换编号重发。成功回执返回最后一段的消息编号，缺失时用任务编号标识受理记录。
+
+核心 `qq.recall` 使用原 `snd_id` 调用 `POST /qq/v1/recall/{snd_id}`。逐段检查 `parts[].result`，`recalled` 表示已撤回，`no_message_id` 表示上游没有提供可撤回编号，例如部分文件。
 
 ## 日志与凭据
 

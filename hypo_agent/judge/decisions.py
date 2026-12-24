@@ -73,7 +73,24 @@ def _prepare_request(question_ids, inputs, cfg, *, model=None, gemini=False):
     return questions, content, text_body, mimes
 
 
-def _gemini_rejection(response):
+# Never log arbitrary provider prose: it may contain the entire prompt, even without quotes.
+_REJECTION_DETAIL = re.compile(
+    r"(?:\b(?:unsupported|invalid|malformed|corrupt(?:ed)?|unknown|unrecognized|missing|bad) "
+    r"(?:image(?: format| data| dimensions| size)?|mime[_ ]?type|media|file|json(?: payload)?|argument|input|request|value|format)"
+    r"|\b(?:failed to|cannot|unable to|could not) (?:decode|parse|process|read) (?:the )?(?:image|media|input|file)"
+    r"|\b(?:image is not valid|invalid image provided|quota exceeded|rate limit exceeded|resource exhausted|payload too large|request entity too large|"
+    r"image too large|size limit exceeded|image size exceeds|not supported)"
+    r"|\b(?:input|contents|parts|inline_data|mime_type)(?:\[\d{1,4}\]|\.(?:parts|inline_data|mime_type|data|image|text))*"
+    r"|\b(?:image/)?(?:jpeg|jpg|png|gif|webp|heic|heif|tiff|bmp)"
+    r"|\b\d{1,6} ?[x×] ?\d{1,6}|\b\d{1,9}(?:\.\d{1,2})? ?(?:bytes|[kmg]i?b|px|pixels)"
+    r")(?!\w)", re.I | re.ASCII)
+_REJECTION_PRIVATE = re.compile(
+    r"""(?i)(?:[a-z][a-z0-9+.-]{0,15}://|www\.|data:)\S+|"""
+    r"""\b(?:[a-z0-9_-]*(?:key|token|secret|password|passwd|auth|credential)|bearer|basic)"""
+    r"""["']?(?:\s*[:=]\s*|\s+)(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|\S+)""")
+
+
+def _gemini_rejection(response, key=None):
     # Provider messages may quote request data. Log the structured reason when present.
     reason = httpx.codes.get_reason_phrase(response.status_code)
     try:
@@ -82,7 +99,21 @@ def _gemini_rejection(response):
         return reason
     error = data.get("error") if isinstance(data, dict) else None
     status = error.get("status") if isinstance(error, dict) else None
-    return status if isinstance(status, str) and re.fullmatch(r"[A-Z][A-Z_]{1,39}", status) else reason
+    if status in ("INVALID_ARGUMENT", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION", "OUT_OF_RANGE",
+                  "UNIMPLEMENTED", "INTERNAL", "UNKNOWN", "PERMISSION_DENIED", "UNAUTHENTICATED"):
+        reason = status
+    message = error.get("message") if isinstance(error, dict) else None
+    if not isinstance(message, str) or not message.strip():
+        return reason
+    if key:
+        message = message.replace(key, "[已隐藏]")
+    message = message.replace(r'\"', '"').replace(r"\'", "'")
+    message = _REJECTION_PRIVATE.sub(" ", message)
+    # Drop the suffix at the first quoted value or JSON container, including truncated JSON.
+    prefix = re.split(r"""[{"'“‘`]|\[(?!\d{1,4}\])""", message, maxsplit=1)[0]
+    prefix = re.split(r"(?i)\b(?:input|prompt|text|history|message|payload)\s*[:=]", prefix, maxsplit=1)[0]
+    detail = " ".join(match[0] for match in _REJECTION_DETAIL.finditer(prefix))[:160]
+    return f"{reason}，详情={detail}" if detail else reason
 
 
 def _gemini_response(data, model):
@@ -141,9 +172,12 @@ class Decisions:
                 headers=headers, timeout=timeout)
             if mimes and response.status_code in (400, 413, 422):
                 log.warning("Gemini Decisions 拒绝含媒体的请求，重试纯文本（HTTP %d，附件数=%d，MIME=%s，原因=%s）",
-                            response.status_code, len(mimes), ", ".join(sorted(set(mimes))), _gemini_rejection(response))
+                            response.status_code, len(mimes), ", ".join(sorted(set(mimes))), _gemini_rejection(response, key))
                 response = await http.post(target.endpoint, content=media.json_bytes(text_body),
                     headers=headers, timeout=target.timeout_s)
+        except httpx.PoolTimeout as exc:
+            log.warning("判断器 HTTP 连接池耗尽（PoolTimeout），endpoint=%s", target.endpoint)
+            raise AgentError("timeout", "判断器连接池超时", True) from exc
         except httpx.TimeoutException as exc:
             raise AgentError("timeout", "判断器响应超时", True) from exc
         except httpx.RequestError as exc:

@@ -10,6 +10,7 @@ import {
 import type { BashOperations, Skill, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { draftDynamicSkill, listDynamicSkillIndex, loadDynamicSkill, validateSkillName } from "./dynamic-skills.ts";
+import { detectImageMimeFromFile } from "./image-mime.ts";
 
 // Built-in definitions carry invariant UI render types. This host uses only their headless API.
 function headless(tool: ToolDefinition<any, any, any>): ToolDefinition {
@@ -177,22 +178,6 @@ async function readableHostFile(
   return actual;
 }
 
-async function imageMimeType(path: string): Promise<string | null> {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const header = Buffer.alloc(16);
-    const result = await file.read(header, 0, header.length, 0);
-    const bytes = header.subarray(0, result.bytesRead);
-    if (bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
-    if (bytes.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return "image/jpeg";
-    if (["GIF87a", "GIF89a"].includes(bytes.toString("latin1", 0, 6))) return "image/gif";
-    if (bytes.toString("latin1", 0, 4) === "RIFF" && bytes.toString("latin1", 8, 12) === "WEBP") return "image/webp";
-    return null;
-  } finally {
-    await file.close();
-  }
-}
-
 function isSensitiveTarget(target: string): boolean {
   return SENSITIVE_FILE_RE.test(target) || /(?:^|\/)(?:\.ssh|\.gnupg|\.aws|\.config\/passbridge)(?:\/|$)/i.test(target);
 }
@@ -285,7 +270,7 @@ export function workerTools(
       const file = await open(await readableHostFile(path, drafts, true), constants.O_RDONLY);
       try { return await file.readFile(); } finally { await file.close(); }
     },
-    detectImageMimeType: async path => imageMimeType(await readableHostFile(path, drafts, true)),
+    detectImageMimeType: async path => detectImageMimeFromFile(await readableHostFile(path, drafts, true)),
   } });
   const commands = new Map(Object.entries(catalog).filter(([, entry]) =>
     (ownerContext || entry.public) && (mode === "office_write" || entry.effect === "read")));

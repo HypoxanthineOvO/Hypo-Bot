@@ -3,7 +3,6 @@ from weakref import WeakValueDictionary
 from hypo_agent.schema import *
 from hypo_agent.nodes.tool_notes import CHAT_TOOLS, DIRECTOR_TOOLS, MANAGER_TOOLS
 from .dispatch import dispatch
-from . import wechat
 from .service import register, start, stop, node_token, identify, identify_mcp, revoke_node_token
 from .invocation import invoke, _invoke_locked, effect_id
 from .audit import description
@@ -12,7 +11,6 @@ DIRECTOR_ONLY = set(DIRECTOR_TOOLS) - set(MANAGER_TOOLS)
 
 
 class Tools:
-    wechat = wechat
     dispatch, register, start, stop = dispatch, register, start, stop
     node_token, identify, identify_mcp, revoke_node_token = node_token, identify, identify_mcp, revoke_node_token
     invoke, _invoke_locked = invoke, _invoke_locked

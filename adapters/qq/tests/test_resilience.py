@@ -224,7 +224,7 @@ async def test_flush_failure_logs_error_code_only(fake, make_adapter, caplog):
 @pytest.mark.asyncio
 async def test_at_all_and_short_names_do_not_count_as_owner_mention(fake, make_adapter):
     from .fake_hypo_qq import bot_message
-    group = "group:1000000021"
+    group = "group:1004452001"
     fake.state.conversations["qq-local"] = [{"id": group, "kind": "group", "title": "项目群"}]
     app, core = make_adapter(fake.url, start_from="beginning", channels=[
         {"channel_id": "qq_owner", "account": "qq-local", "owner_names": ["林", " ", "小林"]},

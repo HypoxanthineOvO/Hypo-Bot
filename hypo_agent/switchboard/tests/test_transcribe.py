@@ -39,9 +39,58 @@ async def test_transcribe_uses_file_path_and_merges_parts(ctx):
     ctx.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
     batch = await pump(ctx, voice_batch(ctx, parts=2))
     event = ctx.store.events.require(batch.event_ids[0])
-    assert calls == [{"path": "audio/0.ogg"}, {"path": "audio/1.ogg"}]
+    root = (ctx.store.path / "files").resolve()
+    assert calls == [{"path": str(root / "audio/0.ogg")}, {"path": str(root / "audio/1.ogg")}]
     assert event.enrich.transcript.status == "ok" and event.enrich.transcript.text == "GPU 进展\nGPU 进展"
     assert batch.tags.matter.category == "question"
+
+
+@pytest.mark.asyncio
+async def test_transcribe_accepts_absolute_path_and_rejects_escape(ctx):
+    from hypo_agent.switchboard.transcribe import resolve_audio_path
+    from hypo_agent.schema import AgentError
+
+    root = (ctx.store.path / "files").resolve()
+    abs_path = root / "wechat" / "clip.wav"
+    assert resolve_audio_path(ctx, str(abs_path)) == abs_path.resolve()
+    assert resolve_audio_path(ctx, "wechat/clip.wav") == abs_path.resolve()
+    for bad in ("../secret.ogg", "/etc/passwd", ""):
+        with pytest.raises(AgentError) as exc_info:
+            resolve_audio_path(ctx, bad)
+        assert exc_info.value.error.code == "invalid_request"
+
+
+@pytest.mark.asyncio
+async def test_transcribe_disabled_marks_failed_and_prompts_owner(ctx):
+    mock_effects(ctx)
+    ctx.config.current.transcribe.mode = "disabled"
+    ctx.config.current.transcribe.endpoint = "https://transcribe.invalid"
+    def handle(_request):
+        raise AssertionError("mode=disabled must not call HTTP transcribe endpoint")
+    await ctx.http.aclose()
+    ctx.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    ctx.judge.judge = AsyncMock(side_effect=AssertionError("disabled 语音不能盲判空文本"))
+    batch = await pump(ctx, voice_batch(ctx, owner=True))
+    event = ctx.store.events.require(batch.event_ids[0])
+    assert event.enrich.transcript.status == "failed"
+    assert not ctx.judge.judge.called
+    assert ctx.gate.submit.call_args.args[0].content[0].text == "这条语音没听清，请再说一遍或打字"
+
+
+@pytest.mark.asyncio
+async def test_transcribe_native_rejects_unsupported_judge_or_format(ctx):
+    mock_effects(ctx)
+    ctx.config.current.transcribe.mode = "native"
+    ctx.config.current.transcribe.endpoint = "https://transcribe.invalid"
+    # Fake judge does not support native audio -> must fail explicitly and fall back to owner prompt.
+    def handle(_request):
+        raise AssertionError("mode=native must not call HTTP transcribe endpoint")
+    await ctx.http.aclose()
+    ctx.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    batch = await pump(ctx, voice_batch(ctx, owner=True))
+    event = ctx.store.events.require(batch.event_ids[0])
+    assert event.enrich.transcript.status == "failed"
+    assert ctx.gate.submit.call_args.args[0].content[0].text == "这条语音没听清，请再说一遍或打字"
 
 
 @pytest.mark.asyncio

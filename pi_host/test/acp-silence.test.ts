@@ -105,6 +105,20 @@ test("a Core tool in flight pauses the silence watchdog", async t => {
   await assert.rejects(pending, /silent for 200ms/);
 });
 
+test("a Core tool finishing does not drop a parallel native ACP tool into the silence window", async t => {
+  const dir = await temp(t);
+  const acp = session(dir, await fakeAgent(dir, "busy_native_tool"), 150, 5_000);
+  t.after(() => acp.dispose());
+  await acp.ensureReady();
+  const pending = acp.prompt("run native and core tools together");
+  // Simulate a parallel Core tool finishing while the 600ms native tool is still running.
+  await new Promise(resolve => setTimeout(resolve, 60));
+  acp.toolStarted();
+  acp.toolFinished();
+  const turn = await pending;
+  assert.equal(turn.text, "long tool ok");
+});
+
 test("session generation increases when the saved ACP session cannot be restored", async t => {
   const dir = await temp(t);
   const ok = await fakeAgent(dir, "ok");

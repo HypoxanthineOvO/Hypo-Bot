@@ -35,7 +35,7 @@ capabilities:
     labels: [{info_class: media_content}]
     supports_status_query: true
     transport: *media_radar_transport
-  # WebBridge 使用专用无登录态 Chrome profile，配置见 MEDIA_RADAR_INTEGRATION_NOTES.md。
+  # Hypo-Browser（http://127.0.0.1:18790）使用独立匿名实例，配置见 MEDIA_RADAR_INTEGRATION_NOTES.md。
   - id: wechat.article.read
     title: 转发微信公众号文章单篇阅读
     description: 通过专用隔离浏览器低频串行读取单篇公众号文章正文与配图，遇验证码返回 needs_human

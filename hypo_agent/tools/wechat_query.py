@@ -3,10 +3,12 @@ from urllib.parse import quote, urlencode
 
 from pydantic import Field, model_validator
 
+from hypo_agent.shared.adapter_transport import AdapterFailure
+from hypo_agent.shared.channels import attachment_adapter, is_qqbot_channel
 from hypo_agent.store.labels import unique
 from hypo_agent.schema import AgentError, Capability, CapabilityCallResult, ContextMessagesArgs, Model, Transport
 from hypo_agent.store.timeline import event_place
-from .attachments import attachment_adapter, require_visible_event
+from .attachments import require_visible_event
 from .contact_requests import adapter_call, is_primary_director
 from .conversation import message_scope
 
@@ -82,9 +84,10 @@ def visible_to(node, key, queries=QUERIES):
     return issubclass(queries[key][0], Scope) or is_primary_director(node)
 
 
-def channel_for(ctx, channel_id, adapter="wechat"):
+def channel_for(ctx, channel_id, adapter="wechat", *, include_simulated=False):
     channels = [c for c in ctx.config.current.channels.channels
-                if c.enabled and c.kind == "real" and attachment_adapter(c, ctx) == adapter
+                if c.enabled and (include_simulated or c.kind == "real")
+                and (include_simulated and c.kind == "simulated" or attachment_adapter(c, ctx) == adapter)
                 and (channel_id is None or c.id == channel_id)]
     if len(channels) != 1:
         raise AgentError("invalid_request" if channels else "not_found",
@@ -109,13 +112,13 @@ def visible_message(ctx, node, delivery, evt_id, place_key):
     return key, message_id, labels
 
 
-def require_place(ctx, node, delivery, key, adapter="wechat"):
+def require_place(ctx, node, delivery, key, adapter="wechat", *, include_simulated=False):
     if not key or not key.partition(":")[2].strip():
         raise AgentError("invalid_request", "请指定 place_key 或可见的 evt_id")
     message_scope(ctx, node, delivery, ContextMessagesArgs(place_key=key))
     if node.kind != "director" and ctx.config.current.gate.enforce_label_levels and ctx.is_owner_place(key):
         raise AgentError("forbidden", "本人私聊仅可按已送达的单条事件查询")
-    return channel_for(ctx, key.partition(":")[0], adapter)
+    return channel_for(ctx, key.partition(":")[0], adapter, include_simulated=include_simulated)
 
 
 def segment(value):
@@ -177,27 +180,47 @@ async def run_query(ctx, node, delivery, key, arguments, queries):
     return CapabilityCallResult(status="ok", data={**data, "channel_id": channel.id}, labels=unique(labels))
 
 
-def prepare_send(ctx, node, delivery, args, adapter="wechat"):
+async def prepare_send(ctx, node, delivery, args, adapter="wechat", *, include_simulated=False):
     place = getattr(args.target, "place", None)
     if not place:
         raise AgentError("invalid_request", "引用或 @ 必须指定 target.place")
-    channel = require_place(ctx, node, delivery, place, adapter)
-    if channel.seen_from != "assistant" or adapter == "qq":
+    channel = require_place(ctx, node, delivery, place, adapter, include_simulated=include_simulated)
+    if channel.seen_from != "assistant":
         raise AgentError("forbidden", "该账号只读")
-    if adapter not in ("wechat", "qqbot"):
+    if adapter == "qq" and channel.kind != "simulated":
+        try:
+            caps = await ctx.outbound.adapter_capabilities(channel)
+        except AdapterFailure as exc:
+            raise AgentError(exc.error.code, exc.error.message, exc.error.retryable) from exc
+        if caps.read_only or not caps.can_send:
+            raise AgentError("forbidden", "该 QQ 渠道只读")
+        if is_qqbot_channel(channel, caps):
+            adapter = "qqbot"
+    if channel.kind != "simulated" and adapter not in ("wechat", "qqbot", "qq", "channel_v1"):
         raise AgentError("invalid_request", "该渠道不支持引用或 @")
     if args.mentions:
         card = ctx.store.places.get(place)
-        group = (card and card.kind == "group") if adapter == "qqbot" else place.endswith("@chatroom")
+        if adapter == "qqbot" or adapter == "channel_v1" or channel.kind == "simulated":
+            group = bool(
+                (card and card.kind == "group")
+                or place.endswith("@chatroom")
+                or place.partition(":")[2].startswith("group:")
+            )
+        elif adapter == "qq":
+            group = place.partition(":")[2].startswith("group:")
+        else:
+            group = place.endswith("@chatroom")
         if not group:
             raise AgentError("invalid_request", "只有群聊支持 @ 成员")
     reply = args.reply_to
     refs = args.source_refs
     labels = args.extra_labels
     message_id = reply if isinstance(reply, str) else getattr(reply, "messageId", None)
-    if adapter == "qqbot" and getattr(reply, "serverId", None):
-        raise AgentError("invalid_request", "QQ Bot 引用请使用同会话的 evt_id 或消息 ID")
+    if adapter in ("qq", "qqbot") and getattr(reply, "serverId", None):
+        raise AgentError("invalid_request", "QQ 引用请使用同会话的 evt_id 或消息 ID")
     if message_id:
+        if adapter == "qq":
+            message_id = message_id.removeprefix("qq:").removeprefix("qq_owner:")
         evt_id = message_id if message_id.startswith("evt_") else None
         if not evt_id:
             known = ctx.store.events.list(dedup_key=f"{channel.id}:{message_id}", limit=1)

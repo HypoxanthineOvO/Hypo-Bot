@@ -217,3 +217,89 @@ async def test_qqbot_recall_send_detail_and_status_capabilities(ctx, monkeypatch
     with pytest.raises(AgentError, match="不能操作其他节点"):
         await invoke(ctx, lane, lane_dlv, "capability.call", "c5",
                      {"capability_id": "qqbot.recall", "args": {"snd_id": "snd_bot_1"}})
+
+
+
+@pytest.mark.parametrize("review", [False, True])
+async def test_qq_assistant_quote_mentions_catalog_attachment_and_recall(ctx, tmp_path, review):
+    from adapters.qq.tests.fake_hypo_qq import FakeState, make_app, SEND_TOKEN
+    from hypo_agent.schema import Label, SendContent
+    from hypo_agent.stickers.catalog import Sticker
+    from hypo_agent.stickers.settings import supports_stickers
+    from hypo_agent.stickers.tests.test_stickers import GIF, add_stickers
+    from hypo_agent.tools.attachments import attachment_adapter
+
+    node = ctx.nodes.director()
+    node.base_labels = [Label(info_class="chitchat")]
+    ctx.store.nodes.put(node)
+    channel = Channel(id="qq", endpoint="http://adapter:18434/qq", seen_from="assistant",
+                      self_account="123", token="core-assistant")
+    ctx.config.current.channels.channels.append(channel)
+    assert attachment_adapter(channel, ctx) == "qq"
+    key = "qq:" + GROUP
+    mid = f"milky:{GROUP}:73"
+    ctx.store.places.put(PlaceCard(place_key=key, kind="group", title="群聊", speak_policy="authorized"))
+    delivery = new_delivery(ctx, node, lambda d: [group_event(ctx, d, "qq", GROUP, mid)], reply_place=key)
+    root = ctx.stickers.catalog().root
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "test.gif").write_bytes(GIF)
+    cloud = [dict(kind="saved", stickerId="wx"), dict(kind="pack", stickerId="wx2", packId="pack")]
+    add_stickers(ctx, Sticker(id="local", creator="saved", source={"kind": "file", "path": "test.gif"},
+                              scopes=["global"], literal="你好", usage_note="打招呼"),
+                 *(Sticker(id=source["kind"], creator=source["kind"], source=source,
+                           scopes=["global"], literal="微信表情") for source in cloud))
+    token = tmp_path / "small-send"
+    token.write_text(SEND_TOKEN)
+    config_dir, config = write_config(tmp_path, "http://127.0.0.1:6280", channels=[
+        dict(channel_id="qq", account="qq-small", allow_send=True, send_allowlist=[GROUP],
+             send_token_file=str(token), allow_send_files=True)])
+    upstream = FakeState()
+    upstream.attachments["qq-small", mid] = [
+        dict(id="a", kind="image", name="a.gif", status="available", mimeType="image/gif")]
+    upstream.attachment_content["qq-small", "a"] = GIF, "image/gif"
+    app = create_app(config_dir=config_dir, data_dir=ctx.store.path / "qq", qq_config=config, run_loop=False,
+                     source_transport=httpx.ASGITransport(app=make_app(upstream)),
+                     send_transport=httpx.ASGITransport(app=make_app(upstream)), env={})
+    previous = ctx.http
+    async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as http:
+        ctx.http = http
+        try:
+            caps = await ctx.outbound.adapter_capabilities(channel)
+            assert supports_stickers(channel, caps)
+            candidates = ctx.stickers.screening(key, ctx.stickers.settings(), caps=caps)
+            assert [item.id for item in candidates] == ["local"]
+            for source in cloud:
+                for selector in (dict(sticker_id=source["kind"]), dict(source=source)):
+                    with pytest.raises(AgentError, match="不支持该云端表情"):
+                        ctx.stickers.resolve(SendContent(type="sticker", **selector), key, caps=caps)
+            favorite = SendContent(type="sticker", source=dict(kind="saved", stickerId="cf_favorite"))
+            assert ctx.stickers.resolve(favorite, key, caps=caps).source == favorite.source
+            args = {"target": {"place": key}, "content": [{"type": "text", "text": "收到"},
+                    {"type": "sticker", "sticker_id": "local"}],
+                    "reply_to": delivery.events[0].id, "mentions": ["qq:456"]}
+            if review:
+                upstream.outcomes = ["needs_review"]
+            sent = await invoke(ctx, node, delivery, "outbox.send", "qq-reply", args)
+            if review:
+                assert sent["status"] == "unknown", sent
+                pending = ctx.store.sends.require(sent["snd_id"])
+                assert not await ctx.outbound.query(pending, key)
+                assert ctx.outbound.query_state(pending)["needs_review"] is True
+                assert len(upstream.tasks) == 1
+                return
+            assert sent["status"] == "sent", sent
+            first, second = [t["payload"] for t in upstream.tasks.values()]
+            assert first["quote"] == {"messageId": mid} and first["mentions"]["users"] == ["456"]
+            assert second["kind"] == "sticker" and second["path"] == str(root / "test.gif")
+            fetched = await invoke(ctx, node, delivery, "capability.call", "qq-fetch", {
+                "capability_id": "qq.attachment.fetch", "args": {"evt_id": delivery.events[0].id}})
+            assert fetched["data"]["attachments"][0]["file_id"].startswith("fil_")
+            recalled = await invoke(ctx, node, delivery, "capability.call", "qq-recall", {
+                "capability_id": "qq.recall", "args": {"snd_id": sent["snd_id"]}})
+            assert [p["result"] for p in recalled["data"]["parts"]] == ["recalled", "recalled"]
+            assert upstream.recalls == [f"milky:{GROUP}:1", f"milky:{GROUP}:2"]
+            caps.can_send = False
+            with pytest.raises(AgentError, match="只读"):
+                await invoke(ctx, node, delivery, "outbox.send", "qq-disabled", args)
+        finally:
+            ctx.http = previous

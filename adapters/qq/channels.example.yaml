@@ -1,17 +1,23 @@
 # 将列表追加到外部 hypo-bot.yaml 的 channels.channels，保留 Sim。
-# 个人 QQ 只读，保留 send_enabled: false。官方机器人另用 qqbot。
 # 单文件配置包可把 token 占位符换成 "${HYPO_QQ_CHANNEL_TOKEN}"，双号分别设置。分文件模式请在私有副本中填入不同的随机值。
 # 并入 git 之外那份配置副本的 channels.yaml（如 $private/config/channels.yaml），
 # 不要把真实令牌写进受 git 跟踪的 config/。见 README「配置」。
 # token 是核心与适配器之间的令牌（自己生成），不是 Hypo-QQ 的令牌。
 # self_account 填本人 QQ 的稳定 ID：qq_owner → Hypo-QQ 账号 qq-local（本人大号，Windows QQNT 本地库只读）。
-# 助手的 QQ 官方机器人渠道 qq 由 adapters/qqbot/ 提供，配置见 adapters/qqbot/channels.example.yaml。
 # 自己发出的消息（outgoing 或发送者等于 self_account）在原始事件里标 from_self=true。
 channels:
   - id: qq_owner
     kind: real
     title: QQ·你的号
-    endpoint: http://127.0.0.1:18424/qq_owner
+    endpoint: http://127.0.0.1:18434/qq_owner
     token: REPLACE_WITH_CORE_ADAPTER_TOKEN_1
     seen_from: owner
     self_account: REPLACE_WITH_OWNER_QQ_ID
+  - id: qq
+    kind: real
+    title: QQ·助手小号
+    endpoint: http://127.0.0.1:18434/qq
+    token: REPLACE_WITH_CORE_ADAPTER_TOKEN_2
+    seen_from: assistant
+    self_account: "REPLACE_WITH_ASSISTANT_QQ_ID"
+    paired_with: qq_owner

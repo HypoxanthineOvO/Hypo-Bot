@@ -99,27 +99,46 @@ def test_hard_screening_and_usage_note_position(ctx):
     assert _candidate_description(lab).splitlines() == ["用法：想半天还是卡住了", "画面：一台过热的电脑"]
 
 
+def _pair_sim_wechat(ctx):
+    for ch in ctx.config.current.channels.channels:
+        if ch.id == "sim_wechat":
+            ch.paired_with = "sim_wechat_owner"
+        elif ch.id == "sim_wechat_owner":
+            ch.paired_with = "sim_wechat"
+
+
 @pytest.mark.parametrize("place_id,other_id", [("wxid_fixture_peer", "wxid_yyy"), ("123@chatroom", "456@chatroom")])
 def test_wechat_scopes_align_only_for_same_place(place_id, other_id):
     assistant, owner = f"wechat:{place_id}", f"wechat_owner:{place_id}"
+    pairs = {"wechat": "wechat_owner", "wechat_owner": "wechat"}
     settings = StickerSettings(circles={"specific": [owner]})
-    assert "specific" in place_scopes(assistant, settings)
+    assert "specific" in place_scopes(assistant, settings, pairs=pairs)
     for actual, configured in ((assistant, owner), (owner, assistant)):
         sticker = saved("private", ["global", configured])
-        assert allowed(sticker, {actual}, settings)
-        assert allowed(sticker, place_scopes(actual, settings), settings)
-        assert not allowed(sticker, place_scopes(f"wechat:{other_id}", settings), settings)
-        assert not allowed(sticker, place_scopes(f"qq:{place_id}", settings), settings)
+        assert allowed(sticker, {actual}, settings, pairs=pairs)
+        assert allowed(sticker, place_scopes(actual, settings, pairs=pairs), settings, pairs=pairs)
+        assert not allowed(sticker, place_scopes(f"wechat:{other_id}", settings, pairs=pairs), settings, pairs=pairs)
+        assert not allowed(sticker, place_scopes(f"qq:{place_id}", settings, pairs=pairs), settings, pairs=pairs)
+
+
+def test_qq_scopes_align_with_paired_with():
+    pairs = {"qq": "qq_owner", "qq_owner": "qq"}
+    settings = StickerSettings(circles={"lab": ["qq_owner:100001001"]})
+    assert "lab" in place_scopes("qq:100001001", settings, pairs=pairs)
+    sticker = saved("qq-only", ["qq_owner:100001001"])
+    assert allowed(sticker, place_scopes("qq:100001001", settings, pairs=pairs), settings, pairs=pairs)
+    assert not allowed(sticker, place_scopes("wechat:100001001", settings, pairs=pairs), settings, pairs=pairs)
 
 
 async def test_direct_peer_inherits_non_family_circles_through_inbox_and_outbox(ctx, adapter_mock):
+    _pair_sim_wechat(ctx)
     ctx.config.current.gate.enforce_label_levels = False
     peer = "sim_wechat:wxid_friend"
     stranger = "sim_wechat:wxid_stranger"
     owner_lab = "sim_wechat_owner:lab@chatroom"
     set_settings(ctx, circles={"demo_lab": [LAB], "family": ["family@chatroom"],
                                 "partner": [LAB], "qq": ["sim_qq:other-group"]},
-                 peer_circle_inherit_exclude=["family", "partner"], exclusive_places=["sim_wechat_owner:wxid_friend"])
+                 peer_circle_inherit_exclude=["family", "partner"])
     add_stickers(ctx, saved("lab-circle", ["demo_lab"]), saved("family-circle", ["family"]),
                  saved("lab-room-only", [owner_lab]), saved("qq-circle", ["qq"]), saved("partner", ["partner"]))
     for route in (peer, stranger):
@@ -269,7 +288,7 @@ async def test_decisions_native_batch_respects_cooldown_and_threshold(ctx, adapt
     ctx.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
     for number in range(4):
         answer = await send(ctx, delivery_in(ctx, LAB), str(number),
-                            {"type": "text", "text": f"这个报错让我想了半天 {number}"})
+                            {"type": "text", "text": f"这个梗让我想了半天 {number}"})
         assert answer["status"] == "sent"
         await asyncio.gather(*ctx.stickers.auto_tasks.values())
     assert len(requests) == 1
@@ -382,6 +401,7 @@ async def test_inbox_collects_once_by_content_and_owner_can_confirm_scope(ctx):
 
 @pytest.mark.parametrize("blocked", ["family@chatroom", FAMILY, "sim_wechat_owner:family@chatroom"])
 async def test_inbox_does_not_collect_others_stickers_in_excluded_family_group(ctx, blocked):
+    _pair_sim_wechat(ctx)
     add_places(ctx)
     set_settings(ctx, no_collect_others_places=[blocked])
     await ctx.inbox.accept("sim_wechat", [incoming(ctx, FAMILY, "family-sticker"),
@@ -392,6 +412,7 @@ async def test_inbox_does_not_collect_others_stickers_in_excluded_family_group(c
 
 
 async def test_capture_from_owner_channel_can_be_used_in_same_wechat_group(ctx):
+    _pair_sim_wechat(ctx)
     add_places(ctx)
     place = "sim_wechat_owner:lab@chatroom"
     await ctx.inbox.accept("sim_wechat_owner", [incoming(ctx, place, "owner-view", seen_from="owner")])
@@ -425,7 +446,10 @@ async def test_custom_registration_enforces_size_and_freezes_retry_payload(ctx):
     registered, = catalog.read().stickers
     assert (registered.tags, registered.pack_title) == (["疑惑"], "芯片日常")
     part = SendContent(type="sticker", sticker_id="thinking")
-    request = type("Request", (), {"id": "snd_frozen"})
+    from hypo_agent.schema import SendRequest
+    request = SendRequest(id="snd_frozen", trace_id=delivery.trace_id, dlv_id=delivery.id,
+                          from_node=delivery.node_id, kind="say", target={"place": LAB},
+                          content=[part], content_hash="fixture")
     body, = ctx.stickers.prepare(request, LAB, AdapterCapabilities(), [part], automatic=False)
     assert body.local_path == str(file)
     file.write_bytes(GIF + b"new")
@@ -509,7 +533,7 @@ async def test_sticker_pick_uses_highest_score_in_recall_order(ctx, monkeypatch,
     assert await ctx.stickers.choose(candidates, "回句话", [], settings, threshold=.8) == candidates[0].id
 
 
-@pytest.mark.parametrize(("count", "expected"), [(3, [0, 1, 0]), (8, [0, 1, 2, 3, 4, 5, 6, 0])])
+@pytest.mark.parametrize(("count", "expected"), [(3, [0, 1, 2]), (8, [0, 1, 2, 3, 4, 5, 6, 0])])
 async def test_automatic_stickers_skip_recent_selections_per_route(ctx, adapter_mock, monkeypatch, count, expected):
     add_places(ctx)
     ctx.config.current.gate.enforce_label_levels = False
@@ -522,7 +546,10 @@ async def test_automatic_stickers_skip_recent_selections_per_route(ctx, adapter_
     def respond(request):
         if request.url.host != "decisions.test":
             return adapter_mock.handle(request)
-        criteria = json.loads(request.content)["questions"]["pick_sticker"]["criteria"]
+        questions = json.loads(request.content)["questions"]
+        if "pick_sticker" not in questions:
+            return httpx.Response(200, json={"answers": {"should_send_sticker": {"type": "noul", "noul": .95}}})
+        criteria = questions["pick_sticker"]["criteria"]
         first = next(iter(criteria))
         return httpx.Response(200, json={"answers": {
             "should_send_sticker": {"type": "noul", "noul": .95},
@@ -749,6 +776,7 @@ async def test_exclusive_places_share_visibility_and_rank_terms(ctx):
         return result["data"]
 
     assert [s["id"] for s in (await listing("all"))["stickers"]] == ["generic", "local", "best"]
+    _pair_sim_wechat(ctx)
     set_settings(ctx, circles={"lab": [LAB]}, exclusive_places=["sim_wechat_owner:lab@chatroom"])
     assert [s["id"] for s in (await listing("exclusive"))["stickers"]] == ["local", "best"]
     with pytest.raises(AgentError, match="使用范围"):
@@ -763,7 +791,7 @@ async def test_exclusive_places_share_visibility_and_rank_terms(ctx):
 
 
 @pytest.mark.parametrize("claim", ["list", "manual"])
-async def test_main_claim_prevents_auto(ctx, adapter_mock, monkeypatch, claim):
+async def test_only_manual_send_claims_turn(ctx, adapter_mock, monkeypatch, claim):
     from unittest.mock import AsyncMock
 
     add_places(ctx)
@@ -779,8 +807,11 @@ async def test_main_claim_prevents_auto(ctx, adapter_mock, monkeypatch, claim):
     else:
         await send(ctx, delivery, "manual", {"type": "sticker", "sticker_id": "ours"})
     await asyncio.gather(*ctx.stickers.auto_tasks.values())
+    assert ctx.stickers.cadence(LAB)["recent_ids"] == ["ours"]
+    if claim == "list":
+        choose.assert_awaited_once()
+        return
     choose.assert_not_awaited()
-    assert ctx.stickers.cadence(LAB)["recent_ids"] == (["ours"] if claim == "manual" else [])
     assert any(entry.detail.get("reason") == "main_claimed"
                for entry in ctx.store.journal.list(trace_id=delivery.trace_id, module="E4"))
 

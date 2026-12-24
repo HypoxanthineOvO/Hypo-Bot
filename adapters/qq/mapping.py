@@ -437,7 +437,7 @@ def to_raw_event(binding, channel, message, *, place_title, sender_name, place_k
     # bot 类账号的 mentions.self 指 @ 了这个号自己。@所有人（mentions.all）不算点名，
     # 即使上游因此把 self 也标成 true；明确列在 userIds 里的 id 仍然算。
     official_group_at = place_kind == "group" and source_kind in ("GROUP_AT_MESSAGE_CREATE", "AT_MESSAGE_CREATE")
-    self_flag = official_group_at or (bool(mentions.get("self")) and not mentions.get("all"))
+    self_flag = (official_group_at or bool(mentions.get("self"))) and not mentions.get("all")
     texts = (body, raw_text) if not quote and body != raw_text else (body,)
     explicit_owner = bool(ids & owner_accounts) or (self_flag and channel.seen_from == "owner")
     mentions_owner = explicit_owner or any(

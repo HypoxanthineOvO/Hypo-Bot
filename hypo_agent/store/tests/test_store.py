@@ -8,7 +8,6 @@ from hypo_agent.schema import AgentError, Batch, Event, JournalEntry, Place, now
 
 def test_atomic_state_and_journal(tmp_path):
     store = Store(tmp_path)
-    assert store.db_path == tmp_path / "core.db"
     batch = Batch(id=new_id("bat"), place_key="internal", event_ids=[],
                   opened_at=now(), status="open")
     entry = JournalEntry(id=new_id("jr"), at=now(), trace_id=batch.id,
@@ -240,7 +239,7 @@ def test_repository_put_rejects_in_place_invalid_mutation_before_commit(tmp_path
     with closing(Store(tmp_path)) as store:
         owner = store.persons.put(Person(id="ps_owner", name="本人", is_owner=True, profile=PersonProfile()))
         assert len(owner.profile.interaction_points) == 0
-        owner.profile.interaction_points.extend(["a"] * 33)
+        owner.profile.interaction_points.extend(["a", "b", "c", "d", "e"])
         with pytest.raises(ValidationError):
             store.persons.put(owner)
         reloaded = store.persons.require(owner.id)

@@ -24,7 +24,7 @@ from .classmate_audit import run_classmate_audit
 from .idle_tasks_doc import DEFAULT_PREAMBLE, ParsedIdleTasks, load_idle_tasks_file
 from .llm import LlmError, extract_json_object, invoke_model
 from .repo_support import HYPO_EXP_REPORT_RULES, CodexRunnerError, run_idle_codex
-from .state import IDLE_FAILURE_LIMIT, State, core_db, parse_time, stable_key, table_exists, utc_now
+from .state import IDLE_MAX_FAILURES, State, core_db, parse_time, stable_key, table_exists, utc_now
 from hypo_agent.shared.text_budget import fit_text
 
 
@@ -786,14 +786,20 @@ async def _notify_report(notifier, *, topic, text, key, severity="info"):
     return result.complete(severity)
 
 
+def _tasks_path(config: IdleSchedulerConfig, base_dir: Path | None) -> Path | None:
+    if not config.tasks_file:
+        return None
+    path = Path(config.tasks_file).expanduser()
+    if not path.is_absolute() and base_dir is not None:
+        path = Path(base_dir).expanduser() / path
+    return path.resolve()
+
+
 def resolve_idle_tasks_document(
     config: IdleSchedulerConfig, *, base_dir: Path | None = None,
 ) -> ParsedIdleTasks:
     parsed = ParsedIdleTasks(DEFAULT_PREAMBLE, [], [])
-    if config.tasks_file:
-        path = Path(config.tasks_file).expanduser()
-        if not path.is_absolute() and base_dir is not None:
-            path = Path(base_dir).expanduser() / path
+    if path := _tasks_path(config, base_dir):
         parsed = load_idle_tasks_file(path)
     tasks = list(parsed.tasks)
     seen = {task.id for task in tasks}
@@ -973,6 +979,56 @@ def _audit_pool(config: IdleSchedulerConfig, pool_states: dict[str, dict], handl
     return max(candidates, key=lambda pool: pool["score"], default=None)
 
 
+async def _subscriptions(config, http_transport):
+    subscriptions = await _works_payload(config, "/api/subscriptions", http_transport)
+    if not isinstance(subscriptions.get("providers"), list):
+        raise ValueError("invalid_subscriptions")
+    return subscriptions
+
+
+def _director_task(task: IdleTaskSpec) -> dict:
+    goal = re.split(r"[。！？\n]|(?<=\.)\s", task.prompt.strip(), maxsplit=1)[0]
+    constraints = task.model_dump(include={"required_pools", "pool_strategy", "branch_base"}, exclude_defaults=True)
+    mode = task.execution_mode
+    if mode is None and task.kind != "prototype":
+        mode = "classmate_audit" if _is_classmate_audit(task) else "readonly"
+    return dict(id=task.id, title=redact_secrets(task.title), repo_path=task.repo_path,
+                kind=task.kind, cooldown_hours=task.cooldown_hours, preferred_providers=task.preferred_providers,
+                execution_mode=mode, goal=fit_text(redact_secrets(goal), 160), **constraints)
+
+
+async def _director_window(config, tasks, state, owner_state, now, http_transport, *, quiet, base_dir):
+    should_yield, reason = owner_should_yield(owner_state or state, config, now)
+    if should_yield and all(_pool_yields_on_coding(p) for p in config.pool_policies.values() if p.enabled):
+        return {"status": "yielded", "reason": reason}
+    try:
+        subscriptions = await _subscriptions(config, http_transport)
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+        return {"status": "failed", "failures": ["works_subscriptions_unavailable"]}
+
+    leases = {lease["pool_id"]: lease for lease in state.list_quota_leases(now=now)}
+    if config.pool_policies:
+        states = evaluate_pools(subscriptions, config, now=now, leases=leases, owner_coding=should_yield)
+        pools = [pool for pool in states.values() if pool["triggered"] and not pool["propose_only"]]
+    else:
+        pools = [pool for pool in _legacy_pool_candidates(subscriptions, config, now=now)
+                 if leases.get(pool["provider_id"], {}).get("mode") != "reserved"]
+    if not pools:
+        return {"status": "yielded", "reason": "no_spare_quota"}
+
+    window = {
+        "type": "idle_window", "to": "director", "expect": "task", "quiet_hours": quiet,
+        "pools": [dict(pool_id=pool.get("pool_id", pool["provider_id"]), provider=pool["provider_id"],
+                       model_spec=pool["model_spec"] or pool.get("mapped_model_spec", ""),
+                       remaining_percent=pool["remaining"], hours_until_reset=pool["hours_until_reset"])
+                  for pool in pools],
+        "tasks": [_director_task(task) for task in tasks if task.approval == "auto"],
+    }
+    if path := _tasks_path(config, base_dir):
+        window["tasks_file"] = str(path)
+    return {"status": "ready", "idle_window": window}
+
+
 async def run_idle_scheduler(
     config: IdleSchedulerConfig, providers: dict[str, LlmProviderConfig], *,
     dry_run: bool = False, notifier=None, sender=None, http_transport=None, at: datetime | None = None,
@@ -995,7 +1051,8 @@ async def run_idle_scheduler(
     tasks = [task for task in all_tasks if task.enabled]
     if task_warnings:
         result["task_file_warnings"] = task_warnings
-    if not config.enabled or not (tasks or config.dynamic_propose.enabled or checkins_enabled or config.active_audit.enabled):
+    if not config.enabled or not (config.director_owned or tasks or config.dynamic_propose.enabled
+                                  or checkins_enabled or config.active_audit.enabled):
         return result
 
     current_now = clock if clock is not None else (utc_now if at is None else lambda: at)
@@ -1008,6 +1065,10 @@ async def run_idle_scheduler(
         now = now.replace(tzinfo=timezone.utc)
     quiet = _in_quiet_hours(now, config.propose_quiet_start_hour, config.propose_quiet_end_hour)
     state = State(config.state_db_path)
+    if config.director_owned:
+        window = await _director_window(config, tasks, state, owner_state, now, http_transport,
+                                        quiet=quiet, base_dir=base_dir)
+        return {**result, **window}
     async with state.locked("idle-scheduler", dry_run=dry_run):
         failures = []
         task_hashes = {task.id: stable_key(task.model_dump(mode="json")) for task in tasks}
@@ -1026,7 +1087,7 @@ async def run_idle_scheduler(
 
         async def retry_alert(task, last):
             attempts = last["failed_attempts"]
-            if attempts >= IDLE_FAILURE_LIMIT:
+            if attempts >= IDLE_MAX_FAILURES:
                 kind = "stopped"
                 action = f"连续失败 {attempts} 次，已停止自动重试。请决定是否修改任务或清零重试次数后再跑。"
             elif last["alert_reason"]:
@@ -1066,7 +1127,7 @@ async def run_idle_scheduler(
                                 state.bind_idle_retry(task.id, version)
                                 last = state.idle_task_last_run(task.id)
                             await retry_alert(task, last)
-                        if last["failed_attempts"] >= IDLE_FAILURE_LIMIT or now < _stored_time(last["next_retry_at"], now):
+                        if last["failed_attempts"] >= IDLE_MAX_FAILURES or now < _stored_time(last["next_retry_at"], now):
                             continue
             eligible.append(task)
 
@@ -1079,9 +1140,7 @@ async def run_idle_scheduler(
             return {**result, "status": "yielded", "reason": reason}
         result["status"] = "ok"
         try:
-            subscriptions = await _works_payload(config, "/api/subscriptions", http_transport)
-            if not isinstance(subscriptions.get("providers"), list):
-                raise ValueError("invalid_subscriptions")
+            subscriptions = await _subscriptions(config, http_transport)
         except (httpx.HTTPError, httpx.InvalidURL, ValueError):
             return {**result, "status": "failed", "failures": [*failures, "works_subscriptions_unavailable"]}
 

@@ -12,6 +12,8 @@ import { AcpProcessHost, trackAcpProcessHost, untrackAcpProcessHost } from "./ac
 import { coreTools, hasShortCoreToolDeadline, READ_ONLY_TOOLS, TOOLS_BY_KIND } from "./core-tools.ts";
 import type { CoreTool, NodeKind } from "./core-tools.ts";
 import type { JournalRange } from "./files.ts";
+import { detectImageMimeFromBytes, formatPromptImageLabel } from "./image-mime.ts";
+import type { PreviewImageMeta } from "./image-mime.ts";
 import { hasRetiredRecord, Journal, privateDirectory, readPrivate, writePrivate } from "./files.ts";
 import { classifyInferenceError, failedInference, makeSession, usableFallbacks } from "./sdk.ts";
 
@@ -20,8 +22,8 @@ export const safeId = (value: unknown): value is string =>
   typeof value === "string" && /^[a-zA-Z0-9_-]{1,160}$/.test(value);
 
 const MAX_DIRECT_PROMPT_IMAGES = 4;
-const MAX_DIRECT_PROMPT_IMAGE_BYTES = 4 * 1024 * 1024;
-const MAX_DIRECT_PROMPT_TOTAL_BYTES = 8 * 1024 * 1024;
+const MAX_DIRECT_PROMPT_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_DIRECT_PROMPT_TOTAL_BYTES = 6 * 1024 * 1024;
 const DIRECT_PROMPT_IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
 
 export interface NodeSpec {
@@ -36,10 +38,18 @@ export interface NodeSpec {
   bootstrap_fingerprint?: string;
 }
 
+export interface NodeContextUsage {
+  used: number;
+  size: number;
+  ratio: number;
+  updated_at?: string;
+}
+
 export interface NodeHostOptions {
   skillIndex?: () => string;
   hostEndpoint?: AcpEndpointInfo;
   fallbackModels?: readonly string[];
+  compactionTriggerTokens?: number;
   agyBinary?: string;
   acpProviders?: AcpProvider[];
   promptIdleTimeoutMs?: number;
@@ -89,7 +99,7 @@ interface Pending {
 
 type ArchiveReadImage = { data?: unknown; mime_type?: unknown };
 type ArchiveReadImageResult = {
-  item?: { data?: { name?: unknown; image?: ArchiveReadImage } };
+  item?: { data?: PreviewImageMeta & { image?: ArchiveReadImage } };
   image?: ArchiveReadImage;
   name?: unknown;
 };
@@ -153,8 +163,11 @@ export class NodeSession {
   private eventRanges: JournalRange[] = [];
   private initializing?: Promise<AgentSession>;
   private session?: AgentSession;
+  private lastSkillIndex?: string;
   private fallbackSessions = new Map<string, AgentSession>();
+  private fallbackSkillIndices = new Map<string, string>();
   private acpSession?: AcpNodeSession;
+  private acpSkillIndex?: string;
   private active?: Pending;
   retired = false;
 
@@ -237,8 +250,40 @@ export class NodeSession {
     return this.retired ? "missing" : this.active ? "busy" : "idle";
   }
 
-  get contextUsage() {
-    return this.acpSession?.getContextUsage();
+  get contextUsage(): NodeContextUsage | undefined {
+    if (this.acpSession) return this.acpSession.getContextUsage();
+    return this.piSdkContextUsage();
+  }
+
+  private piSdkContextUsage(): NodeContextUsage | undefined {
+    const session = this.session;
+    if (!session) return undefined;
+    if (typeof session.getContextUsage === "function") {
+      const usage = session.getContextUsage();
+      if (!usage || usage.tokens === null) return undefined;
+      if (typeof usage.tokens === "number" && Number.isFinite(usage.tokens) && usage.tokens >= 0 &&
+          typeof usage.contextWindow === "number" && Number.isFinite(usage.contextWindow) && usage.contextWindow > 0) {
+        return {
+          used: usage.tokens,
+          size: usage.contextWindow,
+          ratio: usage.tokens / usage.contextWindow,
+        };
+      }
+      return undefined;
+    }
+    const size = session.model?.contextWindow;
+    if (typeof size !== "number" || !Number.isFinite(size) || size <= 0) return undefined;
+    for (let i = session.messages.length - 1; i >= 0; i -= 1) {
+      const message = session.messages[i];
+      if (message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") continue;
+      const usage = message.usage;
+      if (!usage) continue;
+      const used = usage.totalTokens || (usage.input + usage.output + usage.cacheRead + usage.cacheWrite);
+      if (typeof used === "number" && Number.isFinite(used) && used > 0) {
+        return { used, size, ratio: used / size };
+      }
+    }
+    return undefined;
   }
 
   get lastActivity(): number | undefined {
@@ -298,15 +343,32 @@ export class NodeSession {
     void active.done.catch(() => {});
   }
 
-  private buildSystemPrompt(forAcp: boolean): string {
+  private readSkillIndex(): string {
+    return this.hostOpts.skillIndex?.() ?? "";
+  }
+
+  private formatDeliveryPrompt(
+    basePrompt: string, currentSkillIndex: string, lastSkillIndex: string | undefined,
+  ): string {
+    if (currentSkillIndex && currentSkillIndex !== lastSkillIndex) {
+      return `[技能目录已更新，以最新目录为准]\n${currentSkillIndex}\n\n${basePrompt}`;
+    }
+    return basePrompt;
+  }
+
+  private buildSystemPrompt(forAcp: boolean, skillIndex = ""): string {
     const { instructions, guides: _guides, ...metadata } = this.spec.bootstrap;
     const bridgeNote = forAcp
       ? "你通过 hypo_core MCP 工具完成所有查消息、查档案、查业务系统、转交、派工和发消息（工具名以双下划线替代点，例如 outbox__send 对应 outbox.send）。不要直接读写本地数据库或绕过核心工具。以下是当前节点启动资料，以本次派送为准："
       : "以下是当前节点的启动资料。以本次派送为准。Core 工具在模型中的名称以双下划线替代点，例如 outbox.send 对应 outbox__send。";
-    return [instructions, bridgeNote, JSON.stringify(metadata)].join("\n\n");
+    const parts = [instructions, bridgeNote, JSON.stringify(metadata)];
+    if (skillIndex) parts.push(skillIndex);
+    return parts.join("\n\n");
   }
 
-  private async createSession(modelRoute = this.spec.model, transcriptName = "pi.jsonl"): Promise<AgentSession> {
+  private async createSession(
+    modelRoute = this.spec.model, transcriptName = "pi.jsonl", skillIndex = this.readSkillIndex(),
+  ): Promise<AgentSession> {
     const { node_kind } = this.spec;
     const transcript = join(this.dir, transcriptName);
     const sessionManager = existsSync(transcript) ? SessionManager.open(transcript, this.dir) :
@@ -315,23 +377,26 @@ export class NodeSession {
     return makeSession({
       cwd: this.dir, agentDir: this.agentDir, modelRuntime: this.runtime, modelRoute,
       sessionManager, thinkingLevel: node_kind === "director" ? "medium" : "low",
-      systemPrompt: this.buildSystemPrompt(false),
+      systemPrompt: this.buildSystemPrompt(false, skillIndex),
       tools: coreTools(node_kind, this.spec.tools, this.invoke.bind(this)),
+      compactionTriggerTokens: this.hostOpts.compactionTriggerTokens,
     });
   }
 
-  private getOrCreateAcpSession(): AcpNodeSession {
+  private getOrCreateAcpSession(initialSkillIndex?: string): AcpNodeSession {
     if (!this.acpSession) {
       if (!this.hostOpts.hostEndpoint) throw new Error("Pi Host endpoint unavailable for ACP bridge");
       const route = this.acpRoute;
       if (!route) throw new Error("Pi Host ACP model route is unavailable");
       const allowed: readonly string[] = TOOLS_BY_KIND[this.spec.node_kind];
+      const skillIndex = initialSkillIndex ?? this.readSkillIndex();
+      this.acpSkillIndex = skillIndex;
       this.acpSession = new AcpNodeSession({
         nodeKind: this.spec.node_kind,
         ref: this.spec.ref,
         dir: this.dir,
         modelId: route.modelId,
-        systemPrompt: this.buildSystemPrompt(true),
+        systemPrompt: this.buildSystemPrompt(true, skillIndex),
         tools: this.spec.tools.filter(tool => allowed.includes(tool.name)),
         maxSteps: this.spec.max_steps,
         hostEndpoint: this.hostOpts.hostEndpoint,
@@ -412,6 +477,8 @@ export class NodeSession {
   private async prefetchPromptImages(active: Pending, fileIds: string[]) {
     const images: AcpPromptImage[] = [];
     const attachedLabels: string[] = [];
+    const skippedOversized: string[] = [];
+    let hasScaledPreview = false;
     let totalBytes = 0;
     const controller = active.imagePrefetchAbort = new AbortController();
     for (const [index, fileId] of fileIds.entries()) {
@@ -423,20 +490,31 @@ export class NodeSession {
         const image = item?.image ?? result?.image;
         const data = image?.data;
         const mimeType = image?.mime_type;
-        if (typeof data !== "string" || typeof mimeType !== "string" || !DIRECT_PROMPT_IMAGE_MIME_TYPES.has(mimeType) ||
-            data.length > 4 * Math.ceil(MAX_DIRECT_PROMPT_IMAGE_BYTES / 3)) continue;
-        const bytes = Buffer.from(data, "base64").length;
-        if (bytes === 0 || bytes > MAX_DIRECT_PROMPT_IMAGE_BYTES) continue;
-        if (totalBytes + bytes > MAX_DIRECT_PROMPT_TOTAL_BYTES) break;
-        totalBytes += bytes;
+        if (typeof data !== "string" || typeof mimeType !== "string" || !DIRECT_PROMPT_IMAGE_MIME_TYPES.has(mimeType)) {
+          continue;
+        }
+        if (data.length > 4 * Math.ceil(MAX_DIRECT_PROMPT_IMAGE_BYTES / 3)) {
+          skippedOversized.push(fileId);
+          continue;
+        }
+        const raw = Buffer.from(data, "base64");
+        const detectedMime = detectImageMimeFromBytes(raw);
+        if (raw.length === 0 || raw.length > MAX_DIRECT_PROMPT_IMAGE_BYTES ||
+            (detectedMime !== null && detectedMime !== mimeType)) {
+          if (raw.length > MAX_DIRECT_PROMPT_IMAGE_BYTES) skippedOversized.push(fileId);
+          continue;
+        }
+        if (totalBytes + raw.length > MAX_DIRECT_PROMPT_TOTAL_BYTES) break;
+        totalBytes += raw.length;
         images.push({ data, mimeType });
-        const name = item?.name ?? result?.name;
-        attachedLabels.push(typeof name === "string" && name ? `${fileId}（${name}）` : fileId);
+        const { label, isScaledPreview } = formatPromptImageLabel(fileId, item, result?.name);
+        if (isScaledPreview) hasScaledPreview = true;
+        attachedLabels.push(label);
       } catch {
         // Attachment reads are best-effort. The delivery still carries the original file references.
       }
     }
-    return { images, attachedLabels };
+    return { images, attachedLabels, skippedOversized, hasScaledPreview };
   }
 
   private async runAcpTurn(active: Pending, delivery: Delivery, promptText: string, generation?: number) {
@@ -457,16 +535,28 @@ export class NodeSession {
     if (active.reason || this.retired) return;
     if (!acp.supportsPromptImages()) return acp.prompt(promptText);
 
-    const { images, attachedLabels } = await this.prefetchPromptImages(active, fileIds);
+    const { images, attachedLabels, skippedOversized, hasScaledPreview } = await this.prefetchPromptImages(active, fileIds);
     if (active.reason || this.retired) return;
-    if (!images.length || !acp.supportsPromptImages()) return acp.prompt(promptText);
+    if (!images.length || !acp.supportsPromptImages()) {
+      if (skippedOversized.length) {
+        promptText += `\n\n[以下图片超过轻量预览体积上限未直接内联，如需查看请通过原图/附件读取接口处理：${skippedOversized.join("、")}]`;
+      }
+      return acp.prompt(promptText);
+    }
 
-    const acpPromptText = promptText +
-      `\n\n[随本条派送已直接附带以下图片，画面已进入视觉上下文，无需重复调用 archive.read 或 read_file 查看：${attachedLabels.join("、")}]`;
+    const oversizedNote = skippedOversized.length
+      ? `\n[以下图片超过轻量预览体积上限未直接内联：${skippedOversized.join("、")}]`
+      : "";
+    const acpPromptText = hasScaledPreview
+      ? promptText +
+        `\n\n[随本条派送已直接附带以下图片，其中标注为等比缩放预览版的图片为轻量预览版（未裁剪），如需看清小字或细节请调用原图/附件读取接口：${attachedLabels.join("、")}]${oversizedNote}`
+      : promptText +
+        `\n\n[随本条派送已直接附带以下图片，画面已进入视觉上下文，无需重复调用 archive.read 或 read_file 查看：${attachedLabels.join("、")}]${oversizedNote}`;
     try {
       return await acp.prompt(acpPromptText, images);
     } catch (error) {
       if (active.reason || this.retired || this.deliveries.get(active.dlv_id)?.usedTool) throw error;
+      if (classifyInferenceError(error) === "upstream_auth") throw error;
       return acp.prompt(promptText);
     }
   }
@@ -483,32 +573,44 @@ export class NodeSession {
   private async run(
     active: Pending, item: { delivery: Delivery; recovery_note?: string; generation?: number },
   ): Promise<void> {
-    const index = this.hostOpts.skillIndex?.();
-    const promptText = (index ? index + "\n\n" : "") + "当前派送：\n" + (item.recovery_note ?? "") + JSON.stringify(item.delivery);
+    const currentSkillIndex = this.readSkillIndex();
+    const basePrompt = "当前派送：\n" + (item.recovery_note ?? "") + JSON.stringify(item.delivery);
     let primaryOk = false;
     let primaryErrorReason = "inference_failed";
     let completedSession: { kind: "acp" } | { kind: "pi"; session: AgentSession } | undefined;
     try {
       if (this.isAcp) {
         if (!active.reason && !this.retired) {
+          this.getOrCreateAcpSession(currentSkillIndex);
+          const promptText = this.formatDeliveryPrompt(basePrompt, currentSkillIndex, this.acpSkillIndex);
           const turn = await this.runAcpTurn(active, item.delivery, promptText, item.generation);
           if (turn?.hitStepLimit) {
             active.reason ??= "step_limit";
           } else if (turn) {
             if (turn.text.trim()) this.emit(active.dlv_id, "assistant_text", { text: turn.text });
             primaryOk = !active.reason && !this.retired;
-            if (primaryOk) completedSession = { kind: "acp" };
+            if (primaryOk) {
+              if (currentSkillIndex) this.acpSkillIndex = currentSkillIndex;
+              completedSession = { kind: "acp" };
+            }
           }
         }
       } else {
-        const session = this.session ?? await (this.initializing ??= this.createSession().then(s => {
+        const session = this.session ?? await (this.initializing ??= this.createSession(
+          this.spec.model, "pi.jsonl", currentSkillIndex,
+        ).then(s => {
           this.session = s;
+          this.lastSkillIndex = currentSkillIndex;
           return s;
         }));
         if (!active.reason && !this.retired) {
+          const promptText = this.formatDeliveryPrompt(basePrompt, currentSkillIndex, this.lastSkillIndex);
           const turn = await this.runPiSdkTurn(session, active, promptText, active.thinkingLevel);
           primaryOk = turn.ok;
-          if (primaryOk) completedSession = { kind: "pi", session };
+          if (primaryOk) {
+            if (currentSkillIndex) this.lastSkillIndex = currentSkillIndex;
+            completedSession = { kind: "pi", session };
+          }
           if (!turn.ok) {
             primaryErrorReason = turn.errorReason;
           }
@@ -534,20 +636,23 @@ export class NodeSession {
       for (const fallback of candidates) {
         if (active.reason || this.retired || entry?.usedTool) break;
         const transcriptName = this.resolveFallbackTranscript(fallback);
-        const fallbackPromptText =
-          `[系统降级提示] 主模型（${this.spec.model}）当前不可用（原因：${primaryErrorReason}），` +
-          `本轮已自动切换至备用模型（${fallback}）兜底处理。如果本次是对本人（主人）回复，` +
-          `请在回复开头用一句简短自然的话说明主模型故障原因以及当前由 ${fallback} 接管，` +
-          `再正常完成回答或排查；对外（非本人）不要暴露内部模型故障细节。\n\n${promptText}`;
         try {
           let session = this.fallbackSessions.get(fallback);
           if (!session) {
-            session = await this.createSession(fallback, transcriptName);
+            session = await this.createSession(fallback, transcriptName, currentSkillIndex);
             this.fallbackSessions.set(fallback, session);
+            this.fallbackSkillIndices.set(fallback, currentSkillIndex);
           }
+          const fallbackBase = this.formatDeliveryPrompt(basePrompt, currentSkillIndex, this.fallbackSkillIndices.get(fallback));
+          const fallbackPromptText =
+            `[系统降级提示] 主模型（${this.spec.model}）当前不可用（原因：${primaryErrorReason}），` +
+            `本轮已自动切换至备用模型（${fallback}）兜底处理。如果本次是对本人（主人）回复，` +
+            `请在回复开头用一句简短自然的话说明主模型故障原因以及当前由 ${fallback} 接管，` +
+            `再正常完成回答或排查；对外（非本人）不要暴露内部模型故障细节。\n\n${fallbackBase}`;
           active.steps = 0;
           const turn = await this.runPiSdkTurn(session, active, fallbackPromptText, active.thinkingLevel);
           if (turn.ok) {
+            if (currentSkillIndex) this.fallbackSkillIndices.set(fallback, currentSkillIndex);
             recovered = true;
             completedSession = { kind: "pi", session };
             break;
@@ -684,6 +789,7 @@ export class NodeSession {
     this.session?.dispose();
     for (const session of this.fallbackSessions.values()) session.dispose();
     this.fallbackSessions.clear();
+    this.fallbackSkillIndices.clear();
   }
 
   async stop(): Promise<void> {
@@ -695,6 +801,7 @@ export class NodeSession {
     this.session?.dispose();
     for (const session of this.fallbackSessions.values()) session.dispose();
     this.fallbackSessions.clear();
+    this.fallbackSkillIndices.clear();
   }
 }
 

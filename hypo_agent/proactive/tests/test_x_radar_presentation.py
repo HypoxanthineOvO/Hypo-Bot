@@ -94,15 +94,15 @@ async def test_materials_saved_and_deduped_across_sqlite_and_jsonl(tmp_path):
         state_db_path=str(tmp_path / "state.db"),
         materials_jsonl_path=str(jsonl),
         target_urls=["https://x.com/home"],
-        rss_feeds=[{"url": "https://feeds.example.test/public/rss?ch=main&lang=zh"}],
+        rss_feeds=[{"url": "https://api.eqn.news/public/rss?ch=main&lang=zh"}],
         group_routes=[{"target": FAMILY, "topics": ["AI"], "include_url": False, "require_group_copy": True,
                        "tone_hint": "家庭群白话"}],
     )
-    rss_url = "https://feeds.example.test/public/1"
+    rss_url = "https://api.eqn.news/public/1"
     raw_post = {
-        "url": rss_url, "author": "示例新闻", "handle": "示例新闻",
+        "url": rss_url, "author": "方程式新闻", "handle": "方程式新闻",
         "text": "原文报道全文与数据指标：性能提升 3 倍，成本降低 50%。", "timestamp": "2026-11-24T10:00:00Z",
-        "source": "rss", "feed_name": "示例新闻", "topics": ["AI"],
+        "source": "rss", "feed_name": "方程式新闻", "topics": ["AI"],
     }
     collect = AsyncMock(return_value=[])
     collect_rss = AsyncMock(return_value=[raw_post])
@@ -239,15 +239,15 @@ async def test_share_model_rewrites_group_copy_with_persona_and_can_skip_unsuita
         calls.append((spec, sys_prompt, json.loads(user_prompt)))
         if spec == "stage1/selector":
             return LlmResponse(json.dumps({"highlights": stage1_highlights}, ensure_ascii=False), spec, "test")
-        assert "主体感" in sys_prompt
+        assert "群友会立刻想接话" in sys_prompt
         req = json.loads(user_prompt)
         if "实验室" in req["group_persona"]:
             return LlmResponse(json.dumps({"copies": {
-                url_keep: "刚刷到个推理引擎优化，FP8 KV cache 量化把首字延迟压低了 40%，做服务部署的同学可以顺手看下。",
+                url_keep: "推理引擎实测，FP8 KV cache 量化把首字延迟压低了 40%，做服务部署的同学可以顺手看下。",
                 url_drop: None,
             }}, ensure_ascii=False), spec, "test")
         return LlmResponse(json.dumps({"copies": {
-            url_keep: "叔叔阿姨，我刚看到一个让人工智能回话更快的办法，以后大家在手机上问问题响应会更利索。",
+            url_keep: "这项改进能让人工智能回话更快，以后大家在手机上问问题响应会更利索。",
             url_drop: None,
         }}, ensure_ascii=False), spec, "test")
 
@@ -263,9 +263,9 @@ async def test_share_model_rewrites_group_copy_with_persona_and_can_skip_unsuita
     assert [spec for spec, _, _ in calls] == ["stage1/selector", "stage2/writer", "stage2/writer"]
     assert sender.await_count == 2
     lab_call, fam_call = sender.await_args_list
-    assert "刚刷到个推理引擎优化" in lab_call.args[2] and url_keep in lab_call.args[2]
-    assert "叔叔阿姨，我刚看到" in fam_call.args[2] and "https://" not in fam_call.args[2]
-    assert result["highlights"][0]["group_copy"][lab_key].startswith("刚刷到")
+    assert "推理引擎实测" in lab_call.args[2] and url_keep in lab_call.args[2]
+    assert "这项改进" in fam_call.args[2] and "https://" not in fam_call.args[2]
+    assert result["highlights"][0]["group_copy"][lab_key].startswith("推理引擎实测")
     assert result["highlights"][1].get("group_copy", {}) == {}
 
     # Stage 2 failure fails open without breaking delivery

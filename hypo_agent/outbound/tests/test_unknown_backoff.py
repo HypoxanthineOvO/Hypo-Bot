@@ -148,7 +148,7 @@ async def test_stuck_send_fails_after_six_hours_without_resending(ctx, make_send
     ("route", "发给「项目讨论」的", "rate_limited", "渠道限流 " + "请" * 100, "发得太频繁被限流了"),
     ("person", "发给「联系人」的", "unavailable", "发送被拒，Bearer fixture-only-token", "渠道暂时连不上"),
     ("opaque", "有条", "unavailable", "internal_error", "渠道暂时连不上"),
-    ("route", "发给「项目讨论」的", "unavailable", "微信发送任务确认未发送", "微信没确认送达"),
+    ("route", "发给「项目讨论」的", "unavailable", "发送任务确认未发送", "QQ·助手没确认送达"),
 ])
 async def test_send_failure_notification_uses_readable_target_and_short_reason(ctx, make_send, mode, whom,
                                                                           code, error, reason):

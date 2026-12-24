@@ -16,7 +16,7 @@ import time
 import httpx
 
 from hypo_agent.config.loader import read_yaml, validate
-from hypo_agent.egress import SEAL_PORT
+from hypo_agent.egress import ALLOW_AGY_ACP_ENV, SEAL_PORT
 from hypo_agent.logging_setup import redact_log_text
 from hypo_agent.schema import Place, Sender, SimulateRequest
 from hypo_agent.seed.files import load_seed
@@ -31,7 +31,9 @@ ACTIVE_SENDS = {"received", "approved", "sending"}
 DONE_BATCHES = {"done", "failed"}
 PRIVATE_HOST_ENV = {"HYPO_PI_HOST_TOKEN", "HYPO_PI_OFFICE_COMMANDS_FILE", "HYPO_PI_ACP_PROVIDERS",
                     "HYPO_PI_AGY_BINARY", "HYPO_PI_DYNAMIC_SKILLS_DIR", "HYPO_PI_SOCKET", "HYPO_PI_PORT",
-                    "HYPO_PI_SESSIONS_DIR", "HYPO_PI_SKILLS_DIR"}
+                    "HYPO_PI_SESSIONS_DIR", "HYPO_PI_SKILLS_DIR",
+                    "HYPO_AGENT_DB_PATH", "HYPO_AGENT_DATA_DIR", "HYPO_PROACTIVE_STATE_DB_PATH",
+                    "HYPO_CORE_DB_PATH"}
 
 
 def load_scenarios(directory):
@@ -100,8 +102,8 @@ async def ready(http, child, url, headers, label):
 
 
 @asynccontextmanager
-async def session(root, overlay, sim_port, core_port, send_delay_s):
-    assert_l2_egress_sealed(overlay.snapshot, sim_port, root)
+async def session(root, overlay, sim_port, core_port, send_delay_s, *, allow_agy_acp=False):
+    assert_l2_egress_sealed(overlay.snapshot, sim_port, root, allow_agy_acp=allow_agy_acp)
     sim_url, core_url = f"http://127.0.0.1:{sim_port}", f"http://127.0.0.1:{core_port}"
     channels = {channel.id: channel for channel in overlay.snapshot.channels.channels if channel.enabled}
     if not channels:
@@ -111,6 +113,10 @@ async def session(root, overlay, sim_port, core_port, send_delay_s):
     data = root / "data"
     env = {key: value for key, value in os.environ.items() if key not in PRIVATE_HOST_ENV}
     env[SEAL_PORT] = str(sim_port)
+    if allow_agy_acp:
+        env[ALLOW_AGY_ACP_ENV] = "1"
+    else:
+        env.pop(ALLOW_AGY_ACP_ENV, None)
     async with httpx.AsyncClient(timeout=10, trust_env=False) as http:
         async with process(root, env, "adapters.sim", "--config-dir", overlay.directory, "--data-dir", data / "sim",
                            "--files-dir", data / "files", "--core-url", core_url, "--port", sim_port,
@@ -418,7 +424,7 @@ def stage_files(card, root):
         shutil.copyfile(source, target)
 
 
-async def run_card(profile, card, backend, user_bindings):
+async def run_card(profile, card, backend, user_bindings, *, allow_agy_acp=False):
     result = {"id": card.id, "title": card.title, "tags": card.tags, "description": card.description,
               "review_rubric": [item.model_dump() for item in card.review_rubric]}
     if backend == "fake" and (card.requires.real_judge or card.requires.real_runtime):
@@ -427,7 +433,8 @@ async def run_card(profile, card, backend, user_bindings):
         root = Path(temporary)
         sim_port, core_port = ports()
         overlay = make_overlay(profile, root, sim_port, core_port, backend=backend, overrides=card.profile_overrides,
-                               seed_patch=card.seed_patch, fake_session_cases=card.fake_session_cases)
+                               seed_patch=card.seed_patch, fake_session_cases=card.fake_session_cases,
+                               allow_agy_acp=allow_agy_acp, user_bindings=user_bindings)
         snapshot = overlay.snapshot
         if any(not getattr(snapshot.features, name) for name in card.requires.features):
             return result | {"status": "SKIPPED", "reason": "配置包未开启场景需要的功能"}
@@ -436,7 +443,8 @@ async def run_card(profile, card, backend, user_bindings):
             if len(Catalog(overlay.directory / settings.catalog_path).read().stickers) < card.requires.min_stickers:
                 return result | {"status": "SKIPPED", "reason": "配置包的表情数量不足"}
         stage_files(card, root)
-        async with session(root, overlay, sim_port, core_port, card.sim_send_delay_s) as driver:
+        async with session(root, overlay, sim_port, core_port, card.sim_send_delay_s,
+                           allow_agy_acp=allow_agy_acp) as driver:
             driver.bindings = bindings_for(snapshot) | user_bindings
             try:
                 steps, final = await driver.play(card)
@@ -476,7 +484,9 @@ async def run_eval(args):
     if any((out / name).exists() or (out / name).is_symlink() for name in filenames):
         raise ValueError("输出目录含已有审阅结果")
     started = datetime.now(timezone.utc).isoformat()
-    scenarios = [await run_card(args.profile, card, args.backend, user_bindings) for card in cards]
+    allow_agy_acp = getattr(args, "allow_agy_acp", False)
+    scenarios = [await run_card(args.profile, card, args.backend, user_bindings, allow_agy_acp=allow_agy_acp)
+                 for card in cards]
     result = clean({"version": 1, "backend": args.backend, "tags": args.tags,
                     "started_at": started, "scenarios": scenarios})
     review = render_review(result, clean(baseline))

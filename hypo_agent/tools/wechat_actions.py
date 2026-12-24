@@ -1,11 +1,10 @@
 """微信原消息操作。事件按节点可见性解析，账号由适配器渠道绑定。"""
 from typing import Literal
-from urllib.parse import urlencode
-
 from pydantic import Field, model_validator
 
-from hypo_agent.shared.destinations import sendable
 from hypo_agent.schema import AgentError, Capability, CapabilityCallResult, Model, Transport
+from hypo_agent.shared.channels import sendable
+from hypo_agent.shared.wechat_article import article_result, fetch_wechat_article as article
 from hypo_agent.store.labels import unique
 from .attachments import ReFetchArgs, attachment_adapter
 from .contact_requests import adapter_call, wechat_channel
@@ -141,21 +140,3 @@ async def run(ctx, node, delivery, key, arguments, effect_id):
     else:
         data = await adapter_call(ctx, channel, "POST", path, body)
     return CapabilityCallResult(status="ok", data={**data, "channel_id": channel.id}, labels=unique(labels))
-
-
-async def article(ctx, channel, message_id, account, conversation, labels):
-    params = {"account": account} if account else {}
-    if conversation:
-        params["conversation_id"] = conversation
-    path = f"/v1/wechat/messages/{segment(message_id)}/article"
-    data = await adapter_call(ctx, channel, "GET", path + "?" + urlencode(params))
-    return article_result(channel, data, labels)
-
-
-def article_result(channel, data, labels):
-    if not isinstance(data.get("markdown"), str):
-        raise AgentError("unavailable", "微信未返回文章正文")
-    return CapabilityCallResult(status="ok", labels=unique(labels), data={
-        "channel_id": channel.id, "title": data.get("title"), "author": data.get("author"),
-        "url": data.get("url"), "markdown": data["markdown"], "account_name": data.get("accountName"),
-        "published_at": data.get("publishedAt")})

@@ -1,6 +1,6 @@
 from typing import Literal
-from pydantic import Field, StrictBool, model_validator
-from .base import WeChatReply, WeChatMentions, Model, Time, Label, SendContent
+from pydantic import Field, StrictBool, StrictInt, model_validator
+from .base import ReplyRef, Mentions, Model, Time, Label, SendContent
 from .sending import Target, AskContext
 from .work import Executor, AskChange
 from .cards import NodeCard, Person, PlaceCard
@@ -19,6 +19,17 @@ class ArchiveSearchArgs(Model):
 
 class ArchiveReadArgs(Model):
     id: str
+    original: bool = Field(default=False, description="读取图片附件时设为 true 以返回未缩放原图")
+    page_start: StrictInt | None = Field(default=None, ge=1, description="读取 PDF、PPTX、XLSX 等分页文档时的起始页码/工作表序号（从 1 开始）")
+    page_end: StrictInt | None = Field(default=None, ge=1, description="读取 PDF、PPTX、XLSX 等分页文档时的结束页码/工作表序号（从 1 开始，含）")
+    offset: StrictInt | None = Field(default=None, ge=0, description="文档或文本预览的起始字符偏移（从 0 开始），用于续读被截断的后续内容")
+    limit: StrictInt | None = Field(default=None, ge=1, le=60000, description="单次返回的最大字符数（默认 12000，上限 60000）")
+
+    @model_validator(mode="after")
+    def check_page_range(self):
+        if self.page_start is not None and self.page_end is not None and self.page_end < self.page_start:
+            raise ValueError("page_end 不能小于 page_start")
+        return self
 
 
 class ContextMessagesArgs(Model):
@@ -57,14 +68,14 @@ class CapabilityCallArgs(Model):
 
 
 class OutboxSendArgs(Model):
-    as_group: bool = Field(False, exclude_if=lambda v: not v, description="微信连续 2–99 张图片或视频成组发送")
+    as_group: bool = Field(False, exclude_if=lambda v: not v, description="连续 2–99 张图片或视频成组发送")
     kind: Literal["say", "file", "notify_owner"] = "say"
     target: Target
     content: list[SendContent]
-    reply_to: WeChatReply | None = Field(default=None, exclude_if=lambda value: value is None,
-        description="同一微信会话内的可见 evt_id、微信消息 id 或含 messageId/serverId 的原消息引用")
-    mentions: WeChatMentions | None = Field(default=None, exclude_if=lambda value: value is None,
-        description="微信群成员 ID 列表或含 userIds、all、positions 的对象")
+    reply_to: ReplyRef | None = Field(default=None, exclude_if=lambda value: value is None,
+        description="同一会话内的可见 evt_id、渠道消息 id 或含 messageId/serverId 的原消息引用")
+    mentions: Mentions | None = Field(default=None, exclude_if=lambda value: value is None,
+        description="群成员 ID 列表或含 userIds、all、positions 的对象")
     deferrable: bool = False
     extra_labels: list[Label] = Field(default_factory=list)
     source_refs: list[str] = Field(default_factory=list)

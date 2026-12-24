@@ -1,5 +1,4 @@
 # 复制为外部配置包的 qq.yaml，在 adapters.qq.config_file 引用。
-# 个人 QQ 只读，保留 send_enabled: false。官方机器人另用 qqbot。
 # 复制到 git 之外的配置副本（如 $private/config/qq.yaml），用 --qq-config 指定。这里不写令牌。
 # 地址和令牌缺省时按 Hypo-QQ 客户端约定查找：
 #   HYPO_QQ_URL、HYPO_QQ_TOKEN_FILE、HYPO_QQ_TOKEN，
@@ -8,7 +7,8 @@
 # url: http://127.0.0.1:6280
 # token_file: ~/.config/hypo-qq/read-token
 
-send_enabled: false        # 本版本只能为 false；写 true 配置校验直接失败
+send_enabled: false        # 兼容字段，不能单独授权发送
+fallback_catchup_s: 120
 start_from: latest         # 首次启动：latest 只从现在起收；beginning 从事件日志开头补读
 forward_history: false     # 默认转发 live 和补收窗口内的 catchup；true 时也转发 initial_import 等历史事件
 recent_catchup_s: 1800     # 补收窗口（秒，默认 30 分钟，0–86400），按消息原发时间计算；0 表示关闭
@@ -21,7 +21,19 @@ channels:
   - channel_id: qq_owner     # 本人大号
     account: qq-local        # Hypo-QQ 账号 id（Windows QQNT 本地库只读）
     owner_names: []          # 正文里出现即算提到本人的称呼，如 群昵称
-    assistant_accounts: []   # 助手 QQ 官方机器人的 ID；群里 @ 它时报 mentions_assistant
     include_places: []       # 空表示全部会话
     exclude_places: []
-# 助手的官方机器人收发走 adapters/qqbot/（渠道 qq），不在这里配置。
+    assistant_accounts: ["REPLACE_WITH_ASSISTANT_QQ_ID"]
+    suppress_places_when_channel_healthy:
+      qq: ["group:123456"]  # 换成两个账号都在的群
+  - channel_id: qq
+    account: qq-small
+    assistant_names: ["HYX 的小助理"]
+    owner_accounts: ["REPLACE_WITH_OWNER_QQ_ID"]
+    allow_send: false
+    send_allow_all: false
+    send_allowlist: ["group:123456", "c2c:12345678"]
+    # send_token_file: ~/.config/hypo-qq/qq-small-send-token
+    # 开启前，在 Hypo-QQ 的 qq-small 账号下设置 send_media_roots，覆盖核心
+    # data/files 与 data/stickers 的绝对路径，路径各级及文件均不能是符号链接。
+    allow_send_files: false

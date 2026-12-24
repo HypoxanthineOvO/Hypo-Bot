@@ -14,7 +14,7 @@ from hypo_agent.config.models import XRadarConfig
 from hypo_agent.proactive.cli import main as proactive_cli_main, run_job
 from hypo_agent.proactive.llm import LlmResponse
 from hypo_agent.proactive.state import State, _utc, parse_time, stable_key
-from hypo_agent.proactive.x_radar import MAX_DRIP_ATTEMPTS, drain_x_radar_queue, run_x_radar
+from hypo_agent.proactive.x_radar import MAX_DRIP_ATTEMPTS, drain_x_radar_queue, purge_stale_shares, run_x_radar
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 AT = datetime(2026, 11, 24, 14, 15, tzinfo=SHANGHAI)
@@ -68,7 +68,8 @@ def _make_config(tmp_path, **overrides):
 async def _enqueue_batch(cfg, items, *, at=AT, notifier=None, sender=None, rng=None, with_shots=False):
     collect = AsyncMock(return_value=[
         {"url": item["url"], "author": "Example", "handle": "example",
-         "text": item["title"], "timestamp": at.isoformat(), "thumbnail_url": item.get("thumbnail_url")}
+         "text": item["title"], "timestamp": at.isoformat(), "thumbnail_url": item.get("thumbnail_url"),
+         "source_evt_id": item.get("source_evt_id")}
         for item in items
     ])
     model = AsyncMock(return_value=LlmResponse(json.dumps({"highlights": items}, ensure_ascii=False), "radar", "test"))
@@ -215,14 +216,15 @@ async def test_quiet_hours_defer_enqueue_and_block_drain(tmp_path):
     expected_morning = datetime(2026, 11, 25, 9, 5, tzinfo=SHANGHAI)
     assert parse_time(queued[0]["due_at"]).astimezone(SHANGHAI) == expected_morning
     assert parse_time(queued[1]["due_at"]).astimezone(SHANGHAI) == expected_morning + timedelta(minutes=40)
-    assert all(parse_time(row["expires_at"]) > late + timedelta(hours=24) for row in queued)
+    assert all(parse_time(row["expires_at"]) == late + timedelta(hours=2) for row in queued)
 
     quiet_res = await drain_x_radar_queue(cfg, sender=sender, at=datetime(2026, 11, 25, 2, 0, tzinfo=SHANGHAI))
+    assert quiet_res["expired"] == 2
     assert quiet_res["quiet_hours"] is True and quiet_res["sent"] == 0 and sender.await_count == 0
 
 
 @pytest.mark.asyncio
-async def test_overflow_survives_original_expiry_and_is_promoted(tmp_path):
+async def test_overflow_expires_with_active_items(tmp_path):
     cfg = _make_config(
         tmp_path,
         drip_min_delay_minutes=5, drip_max_delay_minutes=5,
@@ -251,21 +253,22 @@ async def test_overflow_survives_original_expiry_and_is_promoted(tmp_path):
         _utc(AT + timedelta(minutes=45)),
     ]
 
-    # An overflow candidate can still be delivered after the original active items expire.
+    # Overflow shares the same hard deadline.
     res = await drain_x_radar_queue(cfg, sender=AsyncMock(return_value=True), at=AT + timedelta(hours=4))
-    assert res["expired"] == 2 and res["sent"] == 1
-    assert len(state.list_radar_share_queue(target=LAB, status="pending")) == 1
+    assert res["expired"] == 4 and res["sent"] == 0
+    assert not state.list_radar_share_queue(target=LAB, status="pending")
     assert not state.list_radar_share_queue(target=LAB, status="queued")
 
 
 @pytest.mark.asyncio
-async def test_daily_cap_defers_and_disabled_route_cancels_pending(tmp_path):
+@pytest.mark.parametrize("hours", [3.0, 24.0])
+async def test_daily_cap_defers_and_disabled_route_cancels_pending(tmp_path, hours):
     cfg = _make_config(
         tmp_path,
         drip_min_delay_minutes=5, drip_max_delay_minutes=5,
         drip_min_gap_minutes=30, drip_max_gap_minutes=30,
         drip_quiet_start_hour=23, drip_quiet_end_hour=9,
-        drip_expire_hours=3.0,
+        drip_expire_hours=hours,
         group_routes=[
             {"target": LAB, "topics": ["AI"], "require_group_copy": True, "daily_cap": 1},
             {"target": QQ, "topics": ["AI"], "require_group_copy": True},
@@ -284,13 +287,16 @@ async def test_daily_cap_defers_and_disabled_route_cancels_pending(tmp_path):
     lab_pending = State(cfg.state_db_path).list_radar_share_queue(target=LAB, status="pending")
     assert len(lab_pending) == 1
     assert parse_time(lab_pending[0]["due_at"]).astimezone(SHANGHAI) == datetime(2026, 11, 25, 9, 5, tzinfo=SHANGHAI)
-    assert parse_time(lab_pending[0]["expires_at"]) > AT + timedelta(hours=24)
+    assert parse_time(lab_pending[0]["expires_at"]) == AT + timedelta(hours=hours)
 
     # Disabling LAB route cancels pending shares for LAB on next drain
     cfg_disabled = cfg.model_copy(update={
         "group_routes": [cfg.group_routes[0].model_copy(update={"enabled": False}), cfg.group_routes[1]]
     })
     res3 = await drain_x_radar_queue(cfg_disabled, sender=sender, at=datetime(2026, 11, 25, 9, 10, tzinfo=SHANGHAI))
+    if hours == 3:
+        assert res3["expired"] == 1 and res3["sent"] == 0
+        return
     assert res3["cancelled"] == 1 and res3["sent"] == 0
     assert State(cfg.state_db_path).list_radar_share_queue(target=LAB, status="cancelled") != []
 
@@ -337,7 +343,7 @@ async def test_failure_isolation_and_backoff_until_max_attempts(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_dry_run_preview_has_planned_due_at_and_creates_no_db(tmp_path):
+async def test_dry_run_preview_has_planned_due_at_and_creates_no_db(tmp_path, offline_thumbnails):
     cfg = _make_config(
         tmp_path,
         drip_min_delay_minutes=5, drip_max_delay_minutes=5,
@@ -360,6 +366,7 @@ async def test_dry_run_preview_has_planned_due_at_and_creates_no_db(tmp_path):
     assert preview_lab[1]["planned_due_at"] == (AT + timedelta(minutes=45)).isoformat()
 
     drain_dry = await drain_x_radar_queue(cfg, dry_run=True, at=AT)
+    offline_thumbnails.assert_not_awaited()
     assert drain_dry["dry_run"] is True and drain_dry["pending"] == 0
     assert not State(cfg.state_db_path).path.exists()
 
@@ -426,3 +433,100 @@ async def test_image_type_error_is_not_retried_as_text(tmp_path):
         await drain_x_radar_queue(cfg, sender=sender, at=AT + timedelta(minutes=5))
     sender.assert_awaited_once()
     assert sender.await_args.kwargs["image_paths"] and sender.await_args.kwargs["image_first"]
+
+
+async def test_purge_legacy_backlog_uses_original_material_time(tmp_path):
+    cfg = _make_config(tmp_path, drip_max_pending_per_group=1)
+    state = State(cfg.state_db_path)
+    old = AT - timedelta(days=6)
+    await _enqueue_batch(cfg, [_highlight(1, "旧稿", .95), _highlight(2, "积压", .91)], at=old)
+    with state.open() as db:
+        db.execute("UPDATE x_radar_share_queue SET created_at=?, expires_at=?, due_at=?",
+                   tuple(_utc(t).isoformat() for t in (AT, AT + timedelta(days=2), AT)))
+    preview = await drain_x_radar_queue(cfg, dry_run=True, at=AT)
+    assert preview["would_expire"] == 4 and not preview["would_send"]
+    assert purge_stale_shares(cfg, at=AT) == 4
+    assert purge_stale_shares(cfg, at=AT) == 0
+    assert len(state.list_radar_share_queue(status="expired")) == 4
+    await _enqueue_batch(cfg, [_highlight(3, "新稿", .96)], at=AT)
+    assert len(state.list_radar_share_queue()) == 2
+
+
+def test_purge_cli_preview_and_cleanup_without_delivery(tmp_path, monkeypatch, capsys):
+    from hypo_agent.config.loader import load
+    from hypo_agent.proactive import cli
+
+    snapshot = load("config")
+    snapshot.gate.dry_run = False
+    cfg = snapshot.proactive.x_radar = _make_config(tmp_path)
+    state = State(cfg.state_db_path)
+    old = AT - timedelta(days=6)
+    state.enqueue_radar_shares(LAB, [dict(
+        id="old", batch_id="legacy", url="https://example.test/old", text="旧稿",
+        due_at=AT, created_at=old, expires_at=AT + timedelta(days=1),
+    )], max_pending=1, at=old)
+    monkeypatch.setattr(cli, "load", lambda directory: snapshot)
+    monkeypatch.setattr(cli, "utc_now", lambda: AT)
+    args = ["x-radar", "--purge-stale-shares"]
+    assert proactive_cli_main([*args, "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"would_expire": 1}
+    assert len(state.list_radar_share_queue()) == 1
+    assert proactive_cli_main(args) == 0
+    assert json.loads(capsys.readouterr().out) == {"expired": 1}
+    assert len(state.list_radar_share_queue(status="expired")) == 1
+
+
+async def test_queue_preview_handles_rows_cancelled_between_reads(tmp_path, monkeypatch):
+    cfg = _make_config(tmp_path)
+    await _enqueue_batch(cfg, [_highlight(1, "过期候选", .95)], at=AT)
+    original = State.radar_deadlines
+
+    def concurrent_cancel(state, hours):
+        assert state.cancel_pending_radar_shares(LAB) == 1
+        return original(state, hours)
+
+    monkeypatch.setattr(State, "radar_deadlines", concurrent_cancel)
+    preview = await drain_x_radar_queue(cfg, dry_run=True, at=AT + timedelta(hours=15))
+    assert preview["would_expire"] == 2 and preview["pending"] == 0 and not preview["would_send"]
+
+
+async def test_thumbnail_lookup_only_after_routing(tmp_path, offline_thumbnails):
+    cfg = _make_config(tmp_path, group_routes=[
+        {"target": target, "topics": ["AI"], "include_url": True} for target in (LAB, QQ)
+    ])
+    items = [_highlight(1, "有图"), _highlight(2, "无图"), _highlight(3, "未入选", topics=["音乐"])]
+    items[0]["thumbnail_url"] = "//cdn.example/a.jpg#crop"
+    items[1]["thumbnail_url"] = "http://localhost/unsafe"
+    offline_thumbnails.return_value = "https://cdn.example/b.jpg#crop"
+    await _enqueue_batch(cfg, items)
+    offline_thumbnails.assert_awaited_once_with(items[1]["url"])
+    state = State(cfg.state_db_path)
+    cards = [json.loads(row[0]) for row in state.read("SELECT payload FROM x_radar_share_cards")]
+    assert sorted(c.get("thumbnail_url", "") for c in cards) == [
+        "", "https://cdn.example/a.jpg", "https://cdn.example/a.jpg", "https://cdn.example/b.jpg",
+    ]
+
+    with state.open() as db:
+        db.execute("UPDATE x_radar_share_cards SET payload=json_set(payload,'$.thumbnail_url','http://127.1/o')")
+    sender = AsyncMock(return_value=True)
+    await drain_x_radar_queue(cfg, sender=sender, at=AT + timedelta(minutes=25))
+    assert sender.await_count == 2
+    assert all("thumbnail_url" not in call.kwargs and call.kwargs["url"] for call in sender.await_args_list)
+
+
+@pytest.mark.parametrize("target, source_evt_id", [(QQ, None), (LAB, "evt_original")])
+@pytest.mark.parametrize("drip", [True, False])
+async def test_skip_thumbnail_for_text_or_forward(tmp_path, offline_thumbnails, target, source_evt_id, drip):
+    cfg = _make_config(tmp_path, drip_delivery=drip, group_routes=[
+        {"target": target, "topics": ["AI"], "include_url": True},
+    ])
+    item = _highlight(1, "无图")
+    item["source_evt_id"] = source_evt_id
+    sender = AsyncMock(return_value=True)
+    await _enqueue_batch(cfg, [item], sender=sender)
+    if drip:
+        await drain_x_radar_queue(cfg, sender=sender, at=AT + timedelta(minutes=25))
+    sender.assert_awaited_once()
+    assert sender.await_args.kwargs["url"] == item["url"]
+    assert sender.await_args.kwargs.get("source_evt_id") == source_evt_id
+    offline_thumbnails.assert_not_awaited()

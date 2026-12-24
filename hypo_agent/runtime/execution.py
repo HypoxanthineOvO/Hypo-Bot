@@ -6,7 +6,7 @@ from hypo_agent.realtime import superseded
 from hypo_agent.schema import AgentError
 from hypo_agent.voice_turn import save_batch_result
 from .commentary_hook import cancel_delayed_ack, stop_delayed_acks
-from .wechat_typing import typing_turn
+from .typing import typing_turn
 from .journal import DeliveryQueue, delivery_entry, pending_nodes, queue_delivery
 
 log = logging.getLogger("hypo_agent.runtime")

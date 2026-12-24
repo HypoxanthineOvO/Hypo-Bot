@@ -25,6 +25,11 @@ def vector_response(cosine):
 @pytest.fixture
 async def recall_case(ctx, monkeypatch):
     ctx.config.current.judges.implementation = "decisions"
+    for ch in ctx.config.current.channels.channels:
+        if ch.id == "sim_wechat":
+            ch.paired_with = "sim_wechat_owner"
+        elif ch.id == "sim_wechat_owner":
+            ch.paired_with = "sim_wechat"
     ctx.store.places.put(PlaceCard(place_key=ROUTE, kind="direct", title="同学"))
     monkeypatch.setenv(KEY_ENV, "fixture")
     monkeypatch.setattr(embeddings, "REQUEST_INTERVAL_S", 0)
@@ -109,14 +114,14 @@ async def test_embeddings_warm_in_background_and_send_top_20_to_judge(ctx, recal
 
     selected = await ctx.stickers._select_for_send(ROUTE, settings, delivery.events, "选一张表情",
                                                   candidates, trace_id="embedding-test")
-    assert selected == "candidate-21"
+    assert selected["ids"] == ["candidate-21"]
     assert picked_options == [f"画面：{index}" for index in range(21, 1, -1)]
     picked_options.clear()
 
     selected = await ctx.stickers._select_for_send(ROUTE, settings, delivery.events, "选一张表情",
                                                   candidates, trace_id="embedding-test")
     # A judgment alone is not a sent receipt.
-    assert selected == "candidate-21"
+    assert selected["ids"] == ["candidate-21"]
     assert picked_options == [f"画面：{index}" for index in range(21, 1, -1)]
     assert len(image_attempts) == 1
 
@@ -197,3 +202,40 @@ async def test_semantic_match_beats_many_keyword_hits(ctx, recall_case):
     await cache.recall(candidates, catalog, ROUTE, draft, [], settings)
     await cache.fill_task
     assert await cache.recall(candidates, catalog, ROUTE, draft, [], settings) == [candidates[-1]]
+
+
+async def test_pack_name_enters_embedding_and_cold_match_survives_partial_index(ctx, recall_case):
+    settings, catalog, candidates = recall_case
+    cache = ctx.stickers.embeddings
+
+    def respond(request):
+        text = embed_parts(request)[0]["text"]
+        return vector_response(1 if text.startswith("task: search result") else .8)
+
+    await ctx.http.aclose()
+    ctx.http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    await cache.recall(candidates, catalog, ROUTE, "试试", [], settings)
+    await cache.fill_task
+    cat = candidates[-2]
+    cat.pack_title = "呆猫八条"
+    cat.tags = ["惊讶"]
+    item = embeddings._input(cat, catalog)
+    assert "呆猫八条" in item.text and "惊讶" in item.text
+    ranked = await cache.recall(candidates, catalog, ROUTE, "呆猫八条太可爱了笑死我了哈哈哈", [], settings)
+    assert len(ranked) == 20 and ranked[-1] == cat
+    assert ranked[0] == candidates[-1]
+
+
+def test_chinese_number_does_not_swallow_bigrams():
+    assert {"1下", "1下子笑死我了", "笑死"} <= embeddings.search_terms("哈哈哈一下子笑死我了")
+    assert {"呆猫", "8条", "8条太可爱", "可爱"} <= embeddings.search_terms("呆猫八条太可爱")
+
+
+async def test_small_catalog_warms_even_when_every_candidate_fits(ctx, recall_case):
+    settings, catalog, candidates = recall_case
+    cache = ctx.stickers.embeddings
+    await ctx.http.aclose()
+    ctx.http = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: index_response(embed_parts(request))))
+    await cache.recall(candidates[1:3], catalog, ROUTE, "晚安", [], settings)
+    await cache.fill_task
+    assert ctx.store.db.execute("SELECT count(*) FROM sticker_embeddings").fetchone() == (2,)

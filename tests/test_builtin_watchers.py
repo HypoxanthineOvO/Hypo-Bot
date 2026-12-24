@@ -32,6 +32,88 @@ def test_watchdog_defaults_to_core_and_accepts_configured_units(tmp_path, monkey
     assert calls[-1][4:] == ["custom-core.service", "custom-adapter.service"]
 
 
+def test_watchdog_systemctl_scope_user_and_system(tmp_path, monkeypatch):
+    monkeypatch.delenv("HYPO_WATCHDOG_SYSTEMCTL_SCOPE", raising=False)
+    assert service_watchdog.build_systemctl_cmd(["show", "core.service"]) == ["systemctl", "--user", "show", "core.service"]
+    assert service_watchdog.build_systemctl_cmd(["restart", "core.service"], scope="system") == [
+        "systemctl", "restart", "core.service"
+    ]
+
+    monkeypatch.setenv("HYPO_WATCHDOG_SYSTEMCTL_SCOPE", "system")
+    assert service_watchdog.build_systemctl_cmd(["start", "core.service"]) == ["systemctl", "start", "core.service"]
+    assert service_watchdog.build_systemctl_cmd(["start", "core.service"], scope="user") == [
+        "systemctl", "--user", "start", "core.service"
+    ]
+
+    commands = []
+    unit_state = {"active": "failed", "result": "exit-code"}
+
+    def fake_subprocess_run(cmd, **_):
+        commands.append(cmd)
+        if "show" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0,
+                stdout=(
+                    f"Id=core.service\nLoadState=loaded\n"
+                    f"ActiveState={unit_state['active']}\nResult={unit_state['result']}\n"
+                ),
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+    monkeypatch.setenv("HYPO_WATCHDOG_CORE_UNIT", "core.service")
+    monkeypatch.delenv("HYPO_WATCHDOG_UNITS", raising=False)
+    monkeypatch.setattr(service_watchdog.subprocess, "run", fake_subprocess_run)
+
+    # Env var selects system scope (no --user for show, reset-failed, start).
+    rc, res = service_watchdog.run_watchdog(state_dir=tmp_path / "sys")
+    assert rc == 0 and res.recovered == ["core.service"]
+    assert commands == [
+        ["systemctl", "show", "--no-pager", "-p", "Id,LoadState,ActiveState,SubState,Result,InvocationID", "core.service"],
+        ["systemctl", "reset-failed", "core.service"],
+        ["systemctl", "start", "core.service"],
+    ]
+
+    # CLI --scope system restarts active stuck core without --user.
+    commands.clear()
+    unit_state.update(active="active", result="success")
+    monkeypatch.setattr(service_watchdog, "_http_probe", lambda *_, **__: 503)
+    state_dir = tmp_path / "restart"
+    for _ in range(3):
+        service_watchdog.main(["--scope", "system", "--state-dir", str(state_dir)])
+    assert commands[-1] == ["systemctl", "restart", "core.service"]
+
+    # Non-zero start/reset-failed must warn and return rc=1 instead of silent success.
+    def failing_subprocess_run(cmd, **_):
+        if "show" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0,
+                stdout="Id=core.service\nLoadState=loaded\nActiveState=failed\nResult=exit-code\n",
+            )
+        if "reset-failed" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, stderr="Access denied")
+        return subprocess.CompletedProcess(cmd, 1, stderr="Interactive authentication required.")
+
+    monkeypatch.setattr(service_watchdog.subprocess, "run", failing_subprocess_run)
+    rc, failed_res = service_watchdog.run_watchdog(state_dir=tmp_path / "denied", scope="system")
+    assert rc == 1 and failed_res.failed == ["core.service"]
+    assert any("[WARN] reset-failed core.service rc=1" in line for line in failed_res.log_lines)
+    assert any("[ERROR] failed to start core.service rc=1" in line for line in failed_res.log_lines)
+    monkeypatch.setattr(service_watchdog.subprocess, "run", fake_subprocess_run)
+
+    commands.clear()
+    service_watchdog.main(["--scope", "user", "--state-dir", str(tmp_path / "usr"), "--dry-run"])
+    assert commands[0][:3] == ["systemctl", "--user", "show"]
+
+    commands.clear()
+    monkeypatch.setenv("HYPO_WATCHDOG_SYSTEMCTL_SCOPE", "user")
+    service_watchdog.main(["--system", "--state-dir", str(tmp_path / "flag"), "--dry-run"])
+    assert commands[0][:2] == ["systemctl", "show"]
+
+    monkeypatch.setenv("HYPO_WATCHDOG_SYSTEMCTL_SCOPE", "bogus")
+    rc, bad = service_watchdog.run_watchdog(state_dir=tmp_path / "bad")
+    assert rc == 1 and "invalid systemctl scope" in bad.log_lines[0]
+
+
 def test_mail_store_roundtrip(tmp_path: Path):
     db = tmp_path / "mail.db"
     store = mail_store.MailStore(db)
@@ -140,18 +222,18 @@ def test_coding_watch_distinguishes_subagents_and_pipelines_from_main_threads():
         # AGY external subagent resume turn (Turn 2 loses prefix in question, kept in first_prompt)
         {"provider": "vspi", "cwd": "/work/repo", "first_prompt": "你是受父协调 Agent（AGY 主线）委派的外置单跳子代理。", "question": "## 续接跟进指令 请继续写完"},
         # AGY external subagent running in sandbox worktree
-        {"provider": "codex", "cwd": "/work/AGY-Subagents/Workspace/Hypo/worktrees/run1", "question": "继续修 bug"},
+        {"provider": "codex", "cwd": "/scratch/users/demo-user/AGY-Subagents/Workspace/Hypo/worktrees/run1", "question": "继续修 bug"},
         # VSPi pipeline non-default profile
-        {"provider": "vspi", "cwd": "/work/Demo-Writer", "profile_name": "demo-news-editor", "question": "整理新闻"},
+        {"provider": "vspi", "cwd": "/home/demo-user/Workspace/Hypo/Hypo-Writer", "profile_name": "robotics-news-editor", "question": "整理新闻"},
         # VSPi picture pipeline step falling back to agent profile
-        {"provider": "vspi", "cwd": "/work/Demo-Writer", "profile_name": "agent", "question": "# 本期配图\n先读 /work/Demo-Writer/workspace/series/news-pipeline/issues/ai-news/2026-12-11/pack.json"},
+        {"provider": "vspi", "cwd": "/home/demo-user/Workspace/Hypo/Hypo-Writer", "profile_name": "agent", "question": "# 本期配图\n先读 /home/demo-user/Workspace/Hypo/Hypo-Writer/workspace/series/news-pipeline/issues/ai-news/2026-12-11/pack.json"},
         # Independent read-only auditor spawned via vspi exec
-        {"provider": "vspi", "cwd": "/work/Demo-Proxy", "question": "你是「Demo-Proxy」的严格**只读**架构与安全审计员。"},
+        {"provider": "vspi", "cwd": "/home/demo-user/Workspace/Hypo/Hypo-Failover", "question": "你是「Hypo-Failover」的严格**只读**架构与安全审计员。"},
         # Smoke / latency probes
         {"provider": "vspi", "cwd": "/home/demo-user", "question": "Reply with exact string OK_DEMO_OPUS and nothing else."},
-        {"provider": "vspi", "cwd": "/work/Demo-Writer", "question": "只回复 NOON_DIRECT_OK，不要改任何文件。"},
+        {"provider": "vspi", "cwd": "/home/demo-user/Workspace/Hypo/Hypo-Writer", "question": "只回复 NOON_DIRECT_OK，不要改任何文件。"},
         # OpenCode pipeline temporary sandbox
-        {"provider": "opencode", "cwd": "/work/Demo-Writer/.pipeline/tmp/info/writer-context", "title": "新闻撰写"},
+        {"provider": "opencode", "cwd": "/home/demo-user/Workspace/Hypo/Hypo-Writer/.pipeline/tmp/info/writer-context", "title": "新闻撰写"},
         # Codex native subagent & exec
         {"provider": "codex", "cwd": "/work/repo", "source": {"subagent": {"thread_spawn": {"depth": 1}}}, "question": "review"},
         {"provider": "codex", "cwd": "/work/repo", "source": "exec", "originator": "codex_exec", "question": "audit"},
@@ -161,15 +243,15 @@ def test_coding_watch_distinguishes_subagents_and_pipelines_from_main_threads():
 
     kept = [
         # Genuine user main threads, including discussions ABOUT subagents or noon pipeline
-        {"provider": "antigravity", "cwd": "/work/Demo-GPU-Sim", "session_title": "3090Ti 低温功耗建模规划", "question": "为啥你的 subagent 不是 GPT 啊？"},
-        {"provider": "codex", "cwd": "/work/Hypo-Agent", "source": "vscode", "originator": "Codex Desktop", "thread_source": "user", "session_title": "排查 Demo 直连隧道不稳定", "question": "帮我看看隧道为什么掉线"},
-        {"provider": "vspi", "cwd": "/work/Demo-Scene", "profile_name": "agent", "question": "了解本仓库状态，规划我们接下来的科研计划"},
-        {"provider": "dsh", "cwd": "/work/Hypo-Agent", "session_title": "梳理需求进度与上游合并", "question": "帮我梳理一下之前我提出过的需求"},
-        {"provider": "antigravity", "cwd": "/work/Demo-Writer", "session_title": "优化午报流水线", "question": "帮我看看今天午报配图怎么总选歪"},
+        {"provider": "antigravity", "cwd": "/home/demo-user/Workspace/Experiments/Demo-GPU-Sim", "session_title": "3090Ti 低温功耗建模规划", "question": "为啥你的 subagent 不是 GPT 啊？"},
+        {"provider": "codex", "cwd": "/home/demo-user/Workspace/Hypo/Hypo-Agent", "source": "vscode", "originator": "Codex Desktop", "thread_source": "user", "session_title": "排查 Demo 直连隧道不稳定", "question": "帮我看看隧道为什么掉线"},
+        {"provider": "vspi", "cwd": "/home/demo-user/Workspace/Experiments/Scene-Complexity", "profile_name": "agent", "question": "了解本仓库状态，规划我们接下来的科研计划"},
+        {"provider": "dsh", "cwd": "/home/demo-user/Workspace/Hypo/Hypo-Agent", "session_title": "梳理需求进度与上游合并", "question": "帮我梳理一下之前我提出过的需求"},
+        {"provider": "antigravity", "cwd": "/home/demo-user/Workspace/Hypo/Hypo-Writer", "session_title": "优化午报流水线", "question": "帮我看看今天午报配图怎么总选歪"},
         # Main thread discussing subagent prompt templates must not be muted
-        {"provider": "antigravity", "cwd": "/work/Hypo-Workflow", "first_prompt": "帮我评审这段模板里的 ## 最终输出硬性格式协议（必须严格遵守）写得合不合理", "question": "再改一版"},
+        {"provider": "antigravity", "cwd": "/home/demo-user/Workspace/Hypo/Hypo-Workflow", "first_prompt": "帮我评审这段模板里的 ## 最终输出硬性格式协议（必须严格遵守）写得合不合理", "question": "再改一版"},
         # Session that started with a smoke check but continued into real work
-        {"provider": "vspi", "cwd": "/work/Hypo-Agent", "profile_name": "agent", "first_prompt": "只回复 OK", "question": "帮我排查一下 Telegram 重试延迟"},
+        {"provider": "vspi", "cwd": "/home/demo-user/Workspace/Hypo/Hypo-Agent", "profile_name": "agent", "first_prompt": "只回复 OK", "question": "帮我排查一下 Telegram 重试延迟"},
     ]
     for record in kept:
         assert not coding_watch.is_subagent_record(record), f"should keep: {record}"

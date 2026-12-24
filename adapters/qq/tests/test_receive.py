@@ -2,7 +2,7 @@ import pytest
 from .conftest import ASSISTANT, OWNER
 from .fake_hypo_qq import FakeServer, bot_message, qq_message
 
-GROUP = "group:1000000021"
+GROUP = "group:1004452001"
 FRIEND = "u_friend_stable_0003"
 DIRECT = f"c2c:{FRIEND}"
 
@@ -200,7 +200,7 @@ async def test_include_and_exclude_places(fake, make_adapter):
         {"channel_id": "qq", "account": "qq"}])
     fake.state.add_event("qq-local", qq_message(1, DIRECT, FRIEND, "排除"))
     fake.state.add_event("qq-local", qq_message(2, GROUP, FRIEND, "收"))
-    fake.state.add_event("qq-local", qq_message(3, "group:1000000022", FRIEND, "不在名单"))
+    fake.state.add_event("qq-local", qq_message(3, "group:1004452002", FRIEND, "不在名单"))
     await app.state.adapter.step()
     assert [e["content"][0]["text"] for e in core.events] == ["收"]
 

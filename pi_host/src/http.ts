@@ -29,6 +29,7 @@ interface Host extends FallbackOptions {
   commands: Record<string, OfficeCommand>;
   auth: string;
   hostEndpoint?: AcpEndpointInfo;
+  compactionTriggerTokens?: number;
   agyBinary?: string;
   acpProviders?: AcpProvider[];
   promptIdleTimeoutMs?: number;
@@ -117,6 +118,7 @@ export function createHost({ fallbackModel, fallbackModels, ...options }: Host) 
     skillIndex: () => frontendSkillIndex(host.skillsDir, dynamicSkillsDir),
     hostEndpoint: host.hostEndpoint,
     fallbackModels: host.fallbackModels,
+    compactionTriggerTokens: host.compactionTriggerTokens,
     agyBinary: host.agyBinary,
     acpProviders: host.acpProviders,
     promptIdleTimeoutMs: host.promptIdleTimeoutMs,
